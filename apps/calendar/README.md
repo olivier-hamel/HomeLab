@@ -254,6 +254,40 @@ Pour l’API, lance `npm test`, `npm run lint`, `npm run typecheck` et `npm run 
 dans `backend/`. Pour le calendrier, utilise `node scripts/test-calendar-ui.mjs`
 depuis la racine après installation de Playwright dans Mémo et de Chrome.
 
+## Notifications sur téléphone (ntfy)
+
+Le backend peut envoyer les notifications de Tempo sans navigateur ouvert.
+Configure dans `backend/.env` le compte HomeLab avec `TEMPO_NTFY_USERNAME` et
+son topic privé avec `NTFY_TOPIC`. `NTFY_SERVER_URL` vaut `https://ntfy.sh` par
+défaut; `NTFY_TOKEN` permet d’utiliser un topic protégé. Le topic reste hors de
+Git et du code envoyé au navigateur. Laisser le compte et le topic vides désactive
+les envois.
+
+Chaque matin à **7 h, heure de Toronto**, chaque événement et chaque tâche
+non terminée ayant une échéance aujourd’hui reçoit **sa propre notification**.
+Les événements sur toute la journée ou commencés la veille sont inclus; les
+éléments sans heure apparaissent dans cet envoi du matin. S’il n’y a rien,
+une notification indique que la journée est libre. Les tâches sans échéance
+ne sont pas rattachées artificiellement à une journée.
+
+Un rappel individuel part **1 h avant** le début d’un événement ou l’échéance
+d’une tâche avec une heure. `TEMPO_NTFY_REMINDER_MINUTES` permet de changer ce
+délai (60 par défaut). Les récurrences respectent leur calendrier et chaque
+coche de tâche. Les changements d’heure suivent Toronto; dans l’heure répétée
+de l’automne, la première occurrence est utilisée et les heures inexistantes
+du printemps avancent d’une heure.
+
+Le serveur vérifie les envois toutes les 30 secondes. MongoDB conserve les
+envois et un verrou temporaire dans `calendar_ntfy_receipts` pour éviter de les
+répéter après un redémarrage ou entre deux instances. Un envoi du matin interrompu
+reprend au premier élément non envoyé; les éléments supprimés ou terminés entre
+les tentatives sont omis. Le matin est rattrapé au redémarrage dans la même
+journée; les rappels sont rattrapés pendant au plus 10 minutes et uniquement avant
+le début ou l’échéance. Un arrêt entre l’acceptation par ntfy et l’écriture du reçu
+MongoDB peut exceptionnellement répéter le dernier message. Les reçus expirent
+après 30 jours. Le serveur HomeLab doit rester en marche et accéder à MongoDB
+et au serveur ntfy.
+
 ## Tâches récurrentes
 
 Les tâches disposent du même champ « Répétition » que les événements : chaque
