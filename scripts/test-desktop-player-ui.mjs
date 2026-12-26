@@ -41,8 +41,9 @@ const srt = '1\n00:00:01,000 --> 00:00:08,000\n<i>Some moments are better</i>\nw
 const intent = { query: 'The quiet hours 2026', label: 'The quiet hours 2026', context: { kind: 'movie', tmdbId: 1 }, media: movie };
 const advice = { provider: 'heuristic', warning: null, ranking: [{ id: 'source', identity: 'match', method: 'heuristic', verdict: 'good' }] };
 
-async function viewing(mode, downloaded) {
+async function viewing(mode, downloaded, stall = false) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, ignoreHTTPSErrors: true });
+  if (stall) await page.clock.install();
   page.on('pageerror', error => errors.push(error.message));
   const requests = [];
   const torrent = { id: 'fixture', title: movie.title, state: 'ready', files: [file], downloaded, downloadSpeed: 1000, connectedPeers: 10, downloadedBytes: 1000, completedBytes: 1000, preloadBytes: 1000, preloadTarget: 1000 };
@@ -52,6 +53,9 @@ async function viewing(mode, downloaded) {
     const request = route.request(), url = new URL(request.url()), path = url.pathname.slice('/api/media/'.length);
     requests.push(path + url.search);
     if (path.startsWith('stream/')) {
+      // Keep the first play() promise pending while torrent statistics still
+      // report an active download. Only the second media request can play.
+      if (stall && requests.filter(p => p.startsWith('stream/')).length === 1) return;
       const bytes = clips[mode], range = /^bytes=(\d+)-(\d*)$/.exec(request.headers().range || '');
       const start = range ? Number(range[1]) : 0, end = range?.[2] ? Math.min(Number(range[2]), bytes.length - 1) : bytes.length - 1;
       await route.fulfill({ status: range ? 206 : 200, headers: { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes', ...(range ? { 'Content-Range': `bytes ${start}-${end}/${bytes.length}` } : {}) }, body: bytes.subarray(start, end + 1) }); return;
@@ -76,6 +80,15 @@ async function viewing(mode, downloaded) {
   await page.goto(`${origin}/?section=tv`);
   await page.getByRole('button', { name: `Watch ${movie.title}`, exact: true }).click();
   await expect(page.locator('.cinema-player')).toBeVisible();
+  if (stall) {
+    await expect.poll(() => requests.filter(p => p.startsWith('stream/')).length).toBe(1);
+    await expect(page.getByText('Loading video', { exact: true })).toBeVisible();
+    await page.clock.fastForward(31_000);
+    await expect.poll(() => requests.filter(p => p.startsWith('stream/')).length).toBe(2);
+    await expect.poll(() => page.locator('video').evaluate(video => video.currentTime)).toBeGreaterThan(0);
+    assert.equal(requests.filter(p => p === 'search').length, 1, 'No new search when reconnecting');
+    await expect(page.locator('.cinema-state')).toHaveCount(0);
+  }
   await expect.poll(() => page.locator('video').evaluate(video => video.readyState)).toBeGreaterThanOrEqual(2);
   await page.locator('video').evaluate(video => video.pause());
   assert.equal(await page.locator('video').evaluate(video => video.controls), false, 'Native controls are replaced');
@@ -88,6 +101,11 @@ async function viewing(mode, downloaded) {
 }
 
 try {
+  const stalled = await viewing('direct', false, true);
+  await stalled.page.clock.fastForward(65_000);
+  assert.equal(stalled.requests.filter(p => p.startsWith('stream/')).length, 2, 'Paused playback never reconnects');
+  await stalled.page.close();
+  checks.push('A pending stream reconnects once without switching sources, and pauses stay paused');
   const { page, requests } = await viewing('remux', false);
   const controls = await page.locator('.cinema-control-row button').evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label')));
   await page.getByRole('button', { name: 'Subtitles', exact: true }).click();

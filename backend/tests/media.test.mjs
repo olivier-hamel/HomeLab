@@ -198,6 +198,45 @@ test('disconnect cancels the upstream body and stream uses downstream backpressu
   const response = await ts.stream(hash, { id: 2 }, new Request('http://dashboard.test/stream'));
   assert.equal(reads, 0); const reader = response.body.getReader(); await reader.read(); assert.equal(reads, 1); await reader.cancel(); assert.equal(signal.aborted, true); assert.equal(cancelled, true);
 });
+test('interrupted and truncated playback reconnect at the next byte without changing the original range', async () => {
+  for (const partial of [true, false]) {
+    const calls = [];
+    const ts = new TorrServer(async (_url, init) => {
+      calls.push(init.headers);
+      const headers = { 'Content-Type': 'video/mp4', ETag: '"fixture"', 'Content-Length': '6' };
+      if (calls.length === 1) {
+        if (!partial) return new Response('ab', { headers });
+        return new Response(new ReadableStream({
+          start(c) { c.enqueue(Buffer.from('ab')); }, pull(c) { c.error(new Error('upstream reset')); },
+        }, { highWaterMark: 0 }), { status: 206, headers: { ...headers, 'Content-Range': 'bytes 10-15/20' } });
+      }
+      return new Response('cdef', { status: 206, headers: { ...headers, 'Content-Length': '4', 'Content-Range': partial ? 'bytes 12-15/20' : 'bytes 2-5/6' } });
+    });
+    const response = await ts.stream(hash, { id: 2, kind: 'video' }, new Request('http://dashboard.test/stream', { headers: partial ? { Range: 'bytes=10-15' } : {} }));
+    assert.equal(response.status, partial ? 206 : 200);
+    assert.equal(await response.text(), 'abcdef');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].get('range'), partial ? 'bytes=12-15' : 'bytes=2-5');
+    assert.equal(calls[1].get('if-range'), '"fixture"');
+  }
+});
+test('playback refuses changed or ignored ranges, bounds retries, and never reconnects on cancel', async () => {
+  for (const mode of ['ignored', 'shifted', 'changed', 'short', 'cancel', 'download']) {
+    let calls = 0;
+    const ts = new TorrServer(async () => {
+      if (++calls === 1 || mode === 'ignored') return new Response('ab', { headers: { 'Content-Length': '6', ETag: '"one"' } });
+      return new Response(mode === 'short' ? 'c' : 'cdef', { status: 206, headers: {
+        'Content-Length': '4', 'Content-Range': mode === 'shifted' ? 'bytes 1-4/6' : 'bytes 2-5/6', ETag: mode === 'changed' ? '"two"' : '"one"',
+      } });
+    });
+    const response = await ts.stream(hash, { id: 2, kind: 'video' }, new Request('http://dashboard.test/stream'), mode === 'download' ? { idleTimeoutMs: 180_000 } : {});
+    if (mode === 'cancel') {
+      const reader = response.body.getReader(); await reader.read(); await reader.cancel();
+    } else if (mode === 'download') assert.equal(await response.text(), 'ab');
+    else await assert.rejects(response.text(), e => e.code === 'stream_interrupted');
+    assert.equal(calls, ['cancel', 'download'].includes(mode) ? 1 : 2);
+  }
+});
 test('request abort is linked to upstream after headers', async () => {
   let upstream;
   const ts = new TorrServer(async (_url, init) => { upstream = init.signal; return new Response(new ReadableStream()); });

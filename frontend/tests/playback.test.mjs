@@ -48,13 +48,14 @@ test('native decoder capabilities preserve direct video even when WebView reject
   globalThis.fetch = async (url, init) => {
     if (url.endsWith('inspect')) return Response.json(inspection);
     submitted = JSON.parse(init.body).supported;
+    assert.ok(!('includeLightCompression' in JSON.parse(init.body)), 'older native players keep their existing plan');
     return Response.json({ mode: 'direct' });
   };
   try {
     const result = await preparePlayback('selected', new AbortController().signal,
       () => { throw new Error('Native playback must not ask WebView'); }, 'android-tv', async source => {
         assert.deepEqual(source, inspection);
-        return ['direct-copy-copy', 'mp4-h264-aac', 'untrusted-option'];
+        return { supported: ['direct-copy-copy', 'mp4-h264-aac', 'untrusted-option'] };
       });
     assert.equal(result.mode, 'direct');
     assert.deepEqual(submitted, ['direct-copy-copy', 'mp4-h264-aac']);
@@ -74,7 +75,7 @@ test('old APKs retain compatibility conversion but an empty native capability li
   };
   try {
     await preparePlayback('selected', new AbortController().signal, () => 'probably', 'android-tv', async () => null);
-    await preparePlayback('selected', new AbortController().signal, () => 'probably', 'android-tv', async () => []);
+    await preparePlayback('selected', new AbortController().signal, () => 'probably', 'android-tv', async () => ({ supported: [] }));
     assert.deepEqual(supported, [['safe'], []]);
   } finally { globalThis.fetch = original; }
 });
@@ -87,7 +88,7 @@ test('cancelling a native capability query prevents preparing a stream', async (
   try {
     await assert.rejects(preparePlayback('selected', controller.signal, () => '', 'android-tv', async () => {
       controller.abort();
-      return [];
+      return { supported: [] };
     }), { name: 'AbortError' });
     assert.equal(requests, 1);
   } finally { globalThis.fetch = original; }

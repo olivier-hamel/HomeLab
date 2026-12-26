@@ -2,6 +2,19 @@ import { count, envNumber, hash, integer, list, magnet, MediaError, record, serv
 import { bounded, jsonRequest, readLimited } from "./http.ts";
 
 export type TorrentFile = { id: number; path: string; size: number | null; kind: "video" | "subtitle" | "other"; sample: boolean };
+
+// Only reconnect when we can prove which bytes are missing from this response.
+// In particular a multipart range cannot be spliced into a single byte stream.
+function videoRange(response: Response) {
+  const length = Number(response.headers.get("content-length"));
+  if (!Number.isSafeInteger(length) || length <= 0 || response.headers.get("content-type")?.startsWith("multipart/")) return;
+  if (response.status === 200 && !response.headers.has("content-range")) return { start: 0, end: length - 1, total: length };
+  const match = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(response.headers.get("content-range") ?? "");
+  if (response.status !== 206 || !match) return;
+  const [start, end, total] = match.slice(1).map(Number);
+  if (Number.isSafeInteger(total) && end < total && end - start + 1 === length) return { start, end, total };
+}
+
 export function normalizeTorrent(value: unknown) {
   const data = record(value);
   const files: TorrentFile[] = list(data.file_stats).slice(0, 5000).map(value => {
@@ -61,6 +74,52 @@ export class TorrServer {
     });
   }
   async stream(id: string, file: TorrentFile, request: Request, options: { idleTimeoutMs?: number } = {}): Promise<Response> {
+    // The download worker already implements durable retries from disk.
+    if (file.kind !== "video" || request.method !== "GET" || options.idleTimeoutMs !== undefined) {
+      return this.streamOnce(id, file, request, options);
+    }
+    const cancelled = new AbortController();
+    const signal = AbortSignal.any([request.signal, cancelled.signal]);
+    const response = await this.streamOnce(id, file, new Request(request, { signal }), options);
+    const range = videoRange(response);
+    if (!range || !response.body) return response;
+    const etag = response.headers.get("etag");
+    let reader = response.body.getReader(), next = range.start, retried = false;
+    const interrupted = () => new MediaError("stream_interrupted", "TorrServer interrupted playback. Retry to resume.");
+    const reconnect = async () => {
+      const headers = new Headers({ Range: `bytes=${next}-${range.end}` });
+      if (etag && !etag.startsWith("W/")) headers.set("If-Range", etag);
+      const resumed = await this.streamOnce(id, file, new Request(request.url, { headers, signal }), options);
+      const remaining = videoRange(resumed);
+      if (signal.aborted || resumed.status !== 206 || !resumed.body || remaining?.start !== next ||
+          remaining.end !== range.end || remaining.total !== range.total || (etag && resumed.headers.get("etag") !== etag)) {
+        await resumed.body?.cancel();
+        throw interrupted();
+      }
+      reader = resumed.body.getReader();
+    };
+    return new Response(new ReadableStream<Uint8Array>({
+      async pull(destination) {
+        for (;;) {
+          const chunk = await reader.read().catch(() => null);
+          if (signal.aborted) throw interrupted();
+          if (chunk && !chunk.done) {
+            next += chunk.value.byteLength;
+            if (next > range.end + 1) { await reader.cancel(); throw interrupted(); }
+            destination.enqueue(chunk.value);
+            return;
+          }
+          if (next === range.end + 1) { destination.close(); return; }
+          if (retried) throw interrupted();
+          retried = true;
+          await reconnect();
+        }
+      },
+      async cancel() { cancelled.abort(); await reader.cancel().catch(() => {}); },
+    }, { highWaterMark: 0 }), { status: response.status, headers: response.headers });
+  }
+
+  private async streamOnce(id: string, file: TorrentFile, request: Request, options: { idleTimeoutMs?: number }): Promise<Response> {
     const url = new URL("stream", serviceUrl("TORRSERVER_BASE_URL"));
     url.search = new URLSearchParams({ link: hash(id), index: String(integer(file.id)), play: "" }).toString();
     const headers = this.headers();

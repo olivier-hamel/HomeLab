@@ -3,6 +3,7 @@ package ca.olivierhamel.homelab;
 import android.content.Intent;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.KeyEvent;
 import android.view.View;
@@ -10,6 +11,7 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.TextView;
+import android.widget.Toast;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.media3.common.AudioAttributes;
@@ -56,7 +58,8 @@ public class NativeVideoPlayerActivity extends AppCompatActivity {
 
     private PlayerView playerView;
     private View playerRoot;
-    private ExoPlayer player;
+    private Player player;
+    private boolean lightCompression;
     private NativeSubtitleOverlay subtitles;
     private Button options;
     private Button anotherSource;
@@ -74,6 +77,35 @@ public class NativeVideoPlayerActivity extends AppCompatActivity {
     private boolean subtitlesEnabled;
     private boolean subtitlesLoading;
     private long subtitleOffsetMs;
+    private long lastProgressMs, lastPositionMs;
+    private long retriedAtMs = -1;
+    private final Runnable checkPlayback = new Runnable() {
+        @Override public void run() {
+            if (player == null || closing || waitingForSource) return;
+            long now = SystemClock.elapsedRealtime();
+            long position = player.getCurrentPosition();
+            if (!player.getPlayWhenReady() || position != lastPositionMs) {
+                lastProgressMs = now;
+                lastPositionMs = position;
+                if (retriedAtMs >= 0 && position >= retriedAtMs + 10_000) retriedAtMs = -1;
+            } else if (now - lastProgressMs >= 30_000) {
+                if (lightCompression) {
+                    restoreNormalPlayback();
+                } else if (retriedAtMs < 0) {
+                    retriedAtMs = position;
+                    Toast.makeText(NativeVideoPlayerActivity.this, "Playback stalled. Reconnecting…", Toast.LENGTH_SHORT).show();
+                    releasePlayer();
+                    initializePlayer();
+                } else {
+                    String message = "Playback stalled after reconnecting. Try another source.";
+                    waitForSource(message, true);
+                    NativeVideoPlayerPlugin.complete(result("error", message, 0));
+                }
+                return;
+            }
+            playerRoot.postDelayed(this, 2_000);
+        }
+    };
     private final Runnable saveProgress = new Runnable() {
         @Override public void run() {
             emitProgress();
@@ -120,6 +152,7 @@ public class NativeVideoPlayerActivity extends AppCompatActivity {
         subtitleOffsetMs = state == null ? (long) (getIntent().getDoubleExtra("subtitleOffsetSeconds", 0) * 1000) : state.getLong("subtitleOffsetMs");
         positionMs = state == null ? (long) (Math.max(0, getIntent().getDoubleExtra("position", 0)) * 1000) : state.getLong("position");
         if (state != null) {
+            lightCompression = state.getBoolean("lightCompression");
             playWhenReady = state.getBoolean("playWhenReady", true);
             durationMs = state.getLong("duration");
             waitingForSource = state.getBoolean("waiting");
@@ -180,6 +213,8 @@ public class NativeVideoPlayerActivity extends AppCompatActivity {
         releasePlayer();
         deleteInitialSubtitle();
         setIntent(intent);
+        lightCompression = false;
+        retriedAtMs = -1;
         subtitleOffsetMs = (long) (intent.getDoubleExtra("subtitleOffsetSeconds", 0) * 1000);
         subtitles.clear();
         positionMs = (long) (Math.max(0, intent.getDoubleExtra("position", 0)) * 1000);
@@ -227,14 +262,18 @@ public class NativeVideoPlayerActivity extends AppCompatActivity {
                 .setUserAgent("HomeLab-TV/" + BuildConfig.VERSION_NAME).setConnectTimeoutMs(30_000).setReadTimeoutMs(90_000);
             String cookie = getIntent().getStringExtra("cookie");
             if (cookie != null && !cookie.isEmpty()) http.setDefaultRequestProperties(Collections.singletonMap("Cookie", cookie));
-            player = new ExoPlayer.Builder(this, new DefaultRenderersFactory(this).setEnableDecoderFallback(true))
+            ExoPlayer engine = new ExoPlayer.Builder(this, new DefaultRenderersFactory(this).setEnableDecoderFallback(true))
                 .setMediaSourceFactory(new DefaultMediaSourceFactory(new DefaultDataSource.Factory(this, http))
                     .setLoadErrorHandlingPolicy(new DefaultLoadErrorHandlingPolicy(5)))
                 .setLoadControl(new DefaultLoadControl.Builder().setBufferDurationsMs(15_000, 50_000, 2_500, 5_000)
                     .setTargetBufferBytes(32 * 1024 * 1024).setPrioritizeTimeOverSizeThresholds(false).build())
                 .setSeekBackIncrementMs(TIMELINE_SEEK_INCREMENT_MS).setSeekForwardIncrementMs(TIMELINE_SEEK_INCREMENT_MS).build();
-            player.setAudioAttributes(new AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true);
-            player.setHandleAudioBecomingNoisy(true);
+            engine.setAudioAttributes(new AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true);
+            engine.setHandleAudioBecomingNoisy(true);
+            MediaItem item = new MediaItem.Builder().setUri(getIntent().getStringExtra(lightCompression ? "lightUrl" : "url"))
+                .setMediaMetadata(new MediaMetadata.Builder().setTitle(getIntent().getStringExtra("title")).build()).build();
+            boolean serverSeek = lightCompression || getIntent().getBooleanExtra("serverSeek", false);
+            player = serverSeek ? new ServerSeekPlayer(engine, item, getIntent().getLongExtra("durationMs", 0)) : engine;
             player.setPlaybackSpeed(speed);
             if (trackParameters != null) player.setTrackSelectionParameters(trackParameters);
             disableEmbeddedText();
@@ -249,20 +288,42 @@ public class NativeVideoPlayerActivity extends AppCompatActivity {
                 }
                 @Override public void onPlayerError(PlaybackException error) {
                     Log.e("HomeLabPlayer", "Playback failed: " + error.getErrorCodeName());
+                    if (lightCompression) {
+                        restoreNormalPlayback();
+                        return;
+                    }
                     String message = "Playback stopped (" + error.getErrorCodeName() + "). Try another source.";
                     waitForSource(message, true);
                     NativeVideoPlayerPlugin.complete(result("error", message, error.errorCode));
                 }
             });
-            MediaItem item = new MediaItem.Builder().setUri(getIntent().getStringExtra("url"))
-                .setMediaMetadata(new MediaMetadata.Builder().setTitle(getIntent().getStringExtra("title")).build()).build();
-            player.setMediaItem(item, positionMs);
             player.setPlayWhenReady(playWhenReady);
-            player.prepare();
+            if (serverSeek) player.seekTo(positionMs);
+            else {
+                player.setMediaItem(item, positionMs);
+                player.prepare();
+            }
+            lastProgressMs = SystemClock.elapsedRealtime();
+            lastPositionMs = positionMs;
+            playerRoot.postDelayed(checkPlayback, 2_000);
         } catch (RuntimeException error) {
             waitForSource("The video could not start. Try another source.", true);
             NativeVideoPlayerPlugin.complete(result("error", "The video player could not start.", 0));
         }
+    }
+
+    private void restoreNormalPlayback() {
+        Toast.makeText(this, R.string.player_compression_failed, Toast.LENGTH_LONG).show();
+        switchCompression(false);
+    }
+
+    private void switchCompression(boolean enabled) {
+        if (player == null || closing || waitingForSource) return;
+        // Capture the full movie time and pause state, closing the previous
+        // request before starting a new one. The subtitle overlay stays alive.
+        releasePlayer();
+        lightCompression = enabled;
+        initializePlayer();
     }
 
     private void disableEmbeddedText() {
@@ -280,6 +341,7 @@ public class NativeVideoPlayerActivity extends AppCompatActivity {
 
     private void releasePlayer() {
         if (player == null) return;
+        playerRoot.removeCallbacks(checkPlayback);
         capturePosition();
         playerView.setPlayer(null);
         player.release();
@@ -410,6 +472,16 @@ public class NativeVideoPlayerActivity extends AppCompatActivity {
         if (qualityInfo != null && !qualityInfo.isEmpty()) {
             items.add("Quality info");
             actions.add(() -> show(menu("Quality info").setMessage(qualityInfo).create()));
+        }
+        if (getIntent().hasExtra("lightUrl")) {
+            items.add(getString(lightCompression ? R.string.player_compression_on : R.string.player_compression_off));
+            actions.add(() -> switchCompression(!lightCompression));
+        } else {
+            String reason = getIntent().getStringExtra("lightUnavailable");
+            if (reason != null && !reason.isEmpty()) {
+                items.add(getString(R.string.player_compression_unavailable));
+                actions.add(() -> showMessage(reason));
+            }
         }
         items.add(getString(subtitlesLoading ? R.string.player_subtitles_loading :
             subtitlesEnabled ? R.string.player_subtitles_on : R.string.player_subtitles_off));
@@ -556,6 +628,7 @@ public class NativeVideoPlayerActivity extends AppCompatActivity {
         capturePosition();
         state.putLong("position", positionMs); state.putLong("duration", durationMs);
         state.putBoolean("playWhenReady", playWhenReady); state.putBoolean("waiting", waitingForSource);
+        state.putBoolean("lightCompression", lightCompression);
         state.putBoolean("subtitlesEnabled", subtitlesEnabled);
         state.putLong("subtitleOffsetMs", subtitleOffsetMs);
         state.putFloat("speed", speed); state.putInt("resizeMode", playerView.getResizeMode());

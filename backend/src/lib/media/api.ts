@@ -12,7 +12,7 @@ import { CatalogueSearch } from "./catalogue-search.ts";
 import { TorrServer, type TorrentFile } from "./torrserver.ts";
 import { Subdl, type SubdlFile } from "./subdl.ts";
 import { FFmpeg } from "./ffmpeg.ts";
-import { choosePlayback, inspectPlayback, type MediaProbe, type PlaybackOption } from "./playback-plan.ts";
+import { choosePlayback, inspectPlayback, lightCompression, type MediaProbe, type PlaybackOption } from "./playback-plan.ts";
 import { ProgressStore, WatchHistoryStore, type ContinueWatchingRecord, type WatchHistoryRecord } from "./progress-store.ts";
 import { MediaRecommendations } from "./recommendations.ts";
 import { Omdb } from "./omdb.ts";
@@ -286,14 +286,23 @@ export function createMediaApi(fetcher: Fetcher = fetch, converter?: Pick<FFmpeg
               return json(inspectPlayback(entry.probe));
             }
             if (!entry.probe) throw new MediaError("input", "Inspect the video before preparing playback.", 400);
-            const option = choosePlayback(inspectPlayback(entry.probe), body.supported);
-            let stream = `/api/media/stream/${id}`;
-            if (option.mode !== "direct") {
+            const { hash, file, probe } = entry;
+            const inspection = inspectPlayback(probe);
+            const option = choosePlayback(inspection, body.supported);
+            // Preparing a handle doesn't run FFmpeg. Only the active URL is
+            // fetched, so switching back to direct playback frees the encoder.
+            const streamFor = (plan: PlaybackOption) => {
+              if (plan.mode === "direct") return `/api/media/stream/${id}`;
               const convertedId = randomUUID();
-              conversions.set(convertedId, { owner, hash: entry.hash, file: entry.file, probe: entry.probe, option });
-              stream = `/api/media/converted/${convertedId}`;
+              conversions.set(convertedId, { owner, hash, file, probe, option: plan });
+              return `/api/media/converted/${convertedId}`;
+            };
+            const prepared = { ...option, stream: streamFor(option), duration: probe.duration };
+            if (body.includeLightCompression === true && Array.isArray(body.supported)) {
+              const light = lightCompression(probe, inspection, body.supported);
+              return json({ ...prepared, ...(typeof light === "string" ? { lightUnavailable: light } : { lightStream: streamFor(light) }) });
             }
-            return json({ ...option, stream, duration: entry.probe.duration });
+            return json(prepared);
           }
           if (path[0] === "subtitles" && path[1] === "search" && path.length === 2) {
             rate(`subtitle-search:${owner}`, 12);

@@ -34,7 +34,7 @@ export async function checkNativePlayer({ call, evaluate, until, activate, origi
       nativePromise(plugin, method, options) {
         if (method === 'removeListener') { listeners.delete(options.callbackId); return Promise.resolve({}); }
         if (plugin === 'Preferences') return Promise.resolve({ value: location.origin });
-        if (method === 'supportedOptions') return Promise.resolve({ supported: options.options.map(option => option.id) });
+        if (method === 'supportedOptions') return Promise.resolve({ supported: options.options.map(option => option.id), lightCompression: true });
         if (method === 'respond') { nativeFixture.responses.push(options); return Promise.resolve({}); }
         if (method === 'status') { nativeFixture.statuses.push(options); return Promise.resolve({}); }
         if (method === 'play') {
@@ -55,6 +55,10 @@ export async function checkNativePlayer({ call, evaluate, until, activate, origi
     await activate('dialog button.bg-orange-600');
     await until('!!document.querySelector(".simple-watch-pending")');
     await until('nativeFixture.plays.length === 1');
+    assert.equal(await evaluate('nativeFixture.plays[0].lightStream'), '/api/media/converted/light');
+    assert.equal(await evaluate('nativeFixture.plays[0].duration'), 120);
+    assert.equal(await evaluate('nativeFixture.plays[0].serverSeek'), false);
+    assert.equal(await evaluate('nativeFixture.plays[0].url'), origin + '/api/media/stream/fixture');
     assert.match(await evaluate('nativeFixture.plays[0].qualityInfo'), /Quality review: Good choice[\s\S]*1080p[\s\S]*5,000 seeders[\s\S]*strong streaming choice/);
     assert.equal(await evaluate('nativeFixture.plays[0].subtitleOffsetSeconds'), -0.5, 'Native playback receives remembered timing');
     await evaluate(`nativeFixture.emit({ action: 'subtitleTiming', playbackId: 'selected', subtitleOffsetSeconds: -1.5 })`);
@@ -79,6 +83,9 @@ export async function checkNativePlayer({ call, evaluate, until, activate, origi
     await until('nativeFixture.plays.length === 2');
     assert.deepEqual(metrics.adds.slice(added), ['best', 'broken', 'source'], 'Source change skips the unavailable torrent');
     assert.equal(await evaluate('nativeFixture.plays[1].position'), 32, 'New source resumes the viewer position');
+    assert.equal(await evaluate('nativeFixture.plays[1].serverSeek'), true);
+    assert.equal(await evaluate('nativeFixture.plays[1].timelineOffset'), 0);
+    assert.equal(await evaluate('nativeFixture.plays[1].url'), origin + '/api/media/converted/normal', 'Native player handles time offsets for both stream variants');
     assert.equal(await evaluate('nativeFixture.plays[1].subtitleOffsetSeconds'), -1.5, 'Reopening the same file restores native timing');
     assert.equal(await evaluate('nativeFixture.open'), true, 'Source replacement keeps the native session open');
     await evaluate(`nativeFixture.complete({ action: 'next', position: 40, duration: 120, ended: false })`);
