@@ -179,7 +179,7 @@ export function createMediaApi(fetcher: Fetcher = fetch, converter?: Pick<FFmpeg
           if (path[0] === "playback") {
             rate(`poll:${owner}`, 45);
             const entry = playback(path[1], owner);
-            const status = entry.hash.startsWith("local:") ? downloads.status(account.user.username, entry.hash.split(":")[2]) : await torrents.status(entry.hash, request.signal);
+            const status = entry.hash.startsWith("local:") ? downloads.status(account.user.username, entry.hash.split(":")[2], profile) : await torrents.status(entry.hash, request.signal);
             entry.files = status.files;
             return json({ ...status, hash: undefined, id: path[1] });
           }
@@ -360,7 +360,7 @@ export function createMediaApi(fetcher: Fetcher = fetch, converter?: Pick<FFmpeg
           }
           if (path[0] === "select") {
             const entry = playback(string(body.id, 64), owner);
-            const current = entry.hash.startsWith("local:") ? downloads.status(account.user.username, entry.hash.split(":")[2]) : await torrents.status(entry.hash, request.signal);
+            const current = entry.hash.startsWith("local:") ? downloads.status(account.user.username, entry.hash.split(":")[2], profile) : await torrents.status(entry.hash, request.signal);
             const file = current.files.find(f => f.id === integer(body.fileId));
             if (!file || file.kind !== "video") throw new MediaError("input", "Choose a video from this torrent's file list.", 400);
             // Separate playback handle per file keeps existing viewers and external links stable.

@@ -42,7 +42,7 @@ export default function NativeServerSetup() {
     <form onSubmit={submit} aria-busy={busy} className="w-full max-w-2xl space-y-6 rounded-2xl border border-neutral-700 bg-neutral-900 p-8">
       <div className="space-y-2">
         <p className="text-sm tracking-[0.2em] text-orange-400">HOMELAB TV</p>
-        <p className="text-sm text-orange-300">BUILD 2026.10.14-connect-1</p>
+        <p className="text-sm text-orange-300">BUILD 1.5.0</p>
         <h1 className="text-3xl font-semibold">Connect to your server</h1>
         <p className="leading-relaxed text-neutral-300">Enter the same dashboard address that works in a browser on your home network or tailnet.</p>
       </div>

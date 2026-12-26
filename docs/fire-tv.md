@@ -71,6 +71,10 @@ Deploy the hosted frontend changes together with the APK: the native menus
 use the page's authenticated media API client.
 
 - Press **Menu**, or **Up** then select **Options**, to open the player menu.
+- In **Téléchargements**, choose **Commencer plus tôt** once the first bytes
+  arrive or wait for **Regarder maintenant**. HomeLab recommends about two
+  minutes of buffered video. Seeking past the saved part may require waiting
+  for peers. The background download continues when you leave the player.
 - Use the **Subtitles: Off / On** button beside Options to toggle English captions.
   It uses the same automatic matching as desktop: try matching subtitle files
   included with the torrent first, then fall back to the subtitle API. No search
@@ -79,7 +83,7 @@ use the page's authenticated media API client.
   Subtitle loading leaves playback running.
 - **Light compression** is off at the start of each video. Select it to switch
   on or off at the current position. Expect a short buffering pause. Version
-  `1.4.0-light-compression` (code 7) and the updated server are both required.
+  `1.4.0-light-compression` (code 7) or later and the updated server are required.
   For direct video, HomeLab targets about 15% fewer video bits at the original
   resolution and frame rate. It copies the default audio track when compatible.
   If HomeLab already needs to encode video, it lowers the quality setting by
@@ -312,12 +316,12 @@ If using the project-local SDK, replace `adb` with
 `.tools\android-sdk\platform-tools\adb.exe`. The Fire TV and computer must be
 on a network that permits the ADB connection.
 
-### Remote page startup diagnostics (native-4)
+### Remote page startup diagnostics
 
 The APK setup screen and hosted frontend both identify themselves as
-`BUILD 2026.09.10-native-4`; the Android package is version code `3`, version
-name `1.1.0-native-4`. Rebuild/redeploy the hosted frontend as well as the APK
-to get the new diagnostics on both origins.
+`BUILD 1.5.0`. The Android package is version code `8`, version name
+`1.5.0-progressive-downloads`. Rebuild and deploy the hosted frontend and APK
+to update both origins.
 
 The native-3 black screen was reproduced on the AFTKA WebView (Chrome 138).
 Its remote HTML and JavaScript loaded, but `prepareNativeApp()` rejected with

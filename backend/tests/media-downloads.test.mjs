@@ -13,7 +13,7 @@ import { MediaError } from '../src/lib/media/core.ts';
 import { TorrServer } from '../src/lib/media/torrserver.ts';
 import { createMediaApi } from '../src/lib/media/api.ts';
 import { FFmpeg } from '../src/lib/media/ffmpeg.ts';
-import { inspectPlayback, choosePlayback } from '../src/lib/media/playback-plan.ts';
+import { inspectPlayback, choosePlayback, lightCompression } from '../src/lib/media/playback-plan.ts';
 import { accountSession } from './fixtures/accounts.mjs';
 
 const hash = 'b'.repeat(40);
@@ -153,6 +153,147 @@ test('concurrent downloads reserve aggregate disk space and release it when canc
   store.retry('oli', second.id);
   await waitUntil(() => transfers.active.has(2), 'Cancellation must release the space reservation');
   await store.remove('oli', second.id);
+});
+
+test('a growing file supports local ranges, waits at EOF, and finishes on the same connection after rename', async t => {
+  const transfers = controlledTransfers();
+  const { store } = await fixture(t, transfers.stream);
+  const row = await store.enqueue('oli', hash, file, intent);
+  await waitUntil(() => transfers.active.has(file.id), 'Transfer did not start');
+  assert.throws(() => store.status('oli', row.id), /pas encore prêt/);
+  await waitUntil(() => store.get('oli', row.id).downloadedBytes === 4, 'Partial bytes must be advertised');
+  const status = store.status('oli', row.id);
+  assert.equal(status.downloaded, false);
+  assert.equal(status.downloadedBytes, 4);
+  assert.equal(status.preloadTarget, 10);
+  assert.throws(() => store.status('max', row.id), /disponible/);
+  const local = (headers = {}, method = 'GET', signal) => store.stream(status.hash, file, new Request('http://dashboard.test/video', { headers, method, signal }));
+  const head = await local({}, 'HEAD');
+  assert.equal(head.headers.get('content-length'), '10');
+  assert.equal((await local({ Range: 'bytes=10-' })).status, 416);
+  assert.equal(await (await local({ Range: 'bytes=1-2' })).text(), 'bc');
+  const delayed = await local({ Range: 'bytes=7-' });
+  const abort = new AbortController();
+  const cancelled = (await local({ Range: 'bytes=4-' }, 'GET', abort.signal)).text();
+  abort.abort();
+  await assert.rejects(cancelled, { name: 'AbortError' });
+  assert.deepEqual(transfers.aborted, []);
+  const response = await local({ Range: 'bytes=1-' });
+  assert.equal(response.headers.get('content-range'), 'bytes 1-9/10');
+  const reader = response.body.getReader();
+  assert.equal(Buffer.from((await reader.read()).value).toString(), 'bcd');
+  let ended = false;
+  const reading = reader.read().then(result => { ended = true; return result; });
+  await new Promise(resolve => setTimeout(resolve, 70));
+  assert(!ended, 'A temporary EOF must not end playback');
+  store.savePlaybackState('oli', row.id, 'max', { playbackPositionSeconds: 12, durationSeconds: 180, subtitleOffsetSeconds: 0.5 });
+  assert.equal(store.status('oli', row.id).playbackState, undefined);
+  transfers.finish(file.id);
+  await waitFor(store, row.id, 'ready');
+  assert.equal(Buffer.from((await reading).value).toString(), 'efghij');
+  assert.equal((await reader.read()).done, true);
+  assert.equal(await delayed.text(), 'hij', 'Opening the body after rename must still work');
+  assert.equal((await local({}, 'HEAD')).headers.get('etag'), head.headers.get('etag'));
+  assert.equal(store.status('oli', row.id, 'max').playbackState.playbackPositionSeconds, 12);
+  assert.equal(transfers.calls.length, 1);
+});
+
+test('seeking past a download uses validated ranges without changing the saved prefix or cancelling the writer', async t => {
+  const transfers = controlledTransfers(), seeks = [];
+  const { store, root } = await fixture(t, async (id, selected, request) => {
+    if (!request.headers.has('range')) return transfers.stream(id, selected, request);
+    assert.equal(id, hash);
+    assert.equal(request.headers.get('cookie'), null);
+    seeks.push(request.headers.get('range'));
+    if (seeks.length === 1) return new Response('hij', { status: 206, headers: { 'Content-Range': 'bytes 7-9/10' } });
+    if (seeks.length === 2) return complete();
+    if (seeks.length === 3) return new Response('abc', { status: 206, headers: { 'Content-Range': 'bytes 0-2/10' } });
+    if (seeks.length === 4) return new Response('h', { status: 206, headers: { 'Content-Range': 'bytes 7-9/10' } });
+    const body = new ReadableStream({ start(controller) { controller.enqueue(Buffer.from('h')); }, cancel() { seeks.push('cancel'); } });
+    return new Response(body, { status: 206, headers: { 'Content-Range': 'bytes 7-9/10' } });
+  });
+  const row = await store.enqueue('oli', hash, file, intent);
+  await waitUntil(() => store.get('oli', row.id).downloadedBytes === 4, 'Missing partial download');
+  const local = store.status('oli', row.id).hash;
+  const tail = () => store.stream(local, file, new Request('http://dashboard/video', { headers: { Range: 'bytes=-3', Cookie: 'private' } }));
+  assert.equal(await (await tail()).text(), 'hij');
+  for (let i = 0; i < 3; i++) await assert.rejects((await tail()).text(), /indisponible/);
+  const reader = (await tail()).body.getReader();
+  await reader.read(); await reader.cancel();
+  assert.deepEqual(seeks, [...Array(5).fill('bytes=7-9'), 'cancel']);
+  assert.deepEqual(transfers.aborted, []);
+  assert.equal(await readFile(join(root, 'files', row.id + '.part'), 'utf8'), 'abcd');
+  assert.equal(store.get('oli', row.id).downloadedBytes, 4);
+  const waiting = (await store.stream(local, file, new Request('http://dashboard/video', { headers: { Range: 'bytes=4-' } }))).text();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  await store.remove('oli', row.id);
+  await assert.rejects(waiting, /disponible/);
+  assert.deepEqual(transfers.aborted, [file.id]);
+});
+
+test('a stalled seek returns to disk mid-range if the download finishes first', async t => {
+  const transfers = controlledTransfers();
+  let stopped = false;
+  const { store } = await fixture(t, async (id, selected, request) => {
+    if (!request.headers.has('range')) return transfers.stream(id, selected, request);
+    assert.equal(request.headers.get('range'), 'bytes=6-9');
+    const body = new ReadableStream({ start(controller) {
+      controller.enqueue(Buffer.from('gh'));
+      request.signal.addEventListener('abort', () => { stopped = true; controller.error(request.signal.reason); }, { once: true });
+    } });
+    return new Response(body, { status: 206, headers: { 'Content-Range': 'bytes 6-9/10' } });
+  });
+  const row = await store.enqueue('oli', hash, file, intent);
+  await waitUntil(() => store.get('oli', row.id).downloadedBytes > 0, 'Missing partial download');
+  const request = new Request('http://dashboard/video', { headers: { Range: 'bytes=6-' }, signal: AbortSignal.timeout(5000) });
+  const reader = (await store.stream(store.status('oli', row.id).hash, file, request)).body.getReader();
+  assert.equal(Buffer.from((await reader.read()).value).toString(), 'gh');
+  const rest = reader.read();
+  transfers.finish(file.id);
+  await waitFor(store, row.id, 'ready');
+  assert.equal(Buffer.from((await rest).value).toString(), 'ij');
+  assert.equal((await reader.read()).done, true);
+  assert(stopped);
+});
+
+test('FFmpeg can probe an MP4 with an unsaved tail index and apply light compression during a download', { skip: process.env.MEDIA_FFMPEG_TESTS !== '1' }, async t => {
+  const execute = promisify(execFile);
+  let writer, source, split;
+  const ranges = [];
+  const { store, root } = await fixture(t, async (_hash, _file, request) => {
+    const range = request.headers.get('range');
+    if (!range) return new Response(new ReadableStream({ start(controller) {
+      writer = controller;
+      controller.enqueue(source.subarray(0, split));
+      request.signal.addEventListener('abort', () => controller.error(request.signal.reason), { once: true });
+    } }));
+    const [, from, to] = /^bytes=(\d+)-(\d+)$/.exec(range);
+    ranges.push(Number(from));
+    return new Response(source.subarray(Number(from), Number(to) + 1), { status: 206, headers: { 'Content-Range': `bytes ${from}-${to}/${source.length}` } });
+  });
+  const path = join(root, 'tail.mp4');
+  await execute(process.env.FFMPEG_PATH || 'ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=24', '-t', '6', '-c:v', 'libx264', '-threads', '1', '-g', '24', '-pix_fmt', 'yuv420p', path]);
+  source = await readFile(path);
+  split = Math.floor(source.length * 0.65);
+  assert(source.indexOf('moov') > split);
+  const selected = { ...file, path: 'tail.mp4', size: source.length };
+  const row = await store.enqueue('oli', hash, selected, intent);
+  await waitUntil(() => store.get('oli', row.id).downloadedBytes === split, 'First portion should be on disk');
+  const local = store.status('oli', row.id).hash;
+  const converter = new FFmpeg(store), signal = AbortSignal.timeout(20000);
+  const probe = await converter.probe(local, selected, signal);
+  assert.equal(probe.duration, 6);
+  assert(ranges.some(offset => offset > split), 'ffprobe must fetch the missing tail');
+  const inspection = inspectPlayback(probe);
+  const option = lightCompression(probe, inspection, inspection.options.map(item => item.id));
+  assert.equal(typeof option, 'object');
+  const response = await converter.stream(local, selected, probe, option, new Request('http://localhost/converted', { signal }), 0);
+  assert.equal(store.get('oli', row.id).state, 'downloading');
+  writer.enqueue(source.subarray(split)); writer.close();
+  const converted = Buffer.from(await response.arrayBuffer());
+  assert.equal(converted.toString('ascii', 4, 8), 'ftyp');
+  await waitFor(store, row.id, 'ready');
+  assert.deepEqual(await readFile(join(root, 'files', row.id)), source);
 });
 
 test('downloads are durable, account-scoped, deduplicated and seekable without TorrServer', async t => {

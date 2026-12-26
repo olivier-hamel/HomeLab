@@ -254,7 +254,7 @@ export function TitleDetails({ title, close, find, download, simple, initialProg
   </dialog>;
 }
 function Episodes({ title, season, find, download, simple }: { title: Details; season: number; find: (intent: SearchIntent) => void; download?: (intent: SearchIntent) => void; simple: boolean }) {
-  const [episodes, setEpisodes] = useState<{ number: number; name: string; overview: string; airDate: string }[] | null>(null);
+  const [episodes, setEpisodes] = useState<{ number: number; name: string; overview: string; airDate: string; runtimeMinutes?: number | null }[] | null>(null);
   const [episode, setEpisode] = useState("");
   const [error, setError] = useState("");
   useEffect(() => {
@@ -264,12 +264,12 @@ function Episodes({ title, season, find, download, simple }: { title: Details; s
   }, [title.id, season]);
   const selected = episodes?.find(e => e.number === Number(episode));
   if (simple) return <div className="space-y-3">
-    {error ? <p role="alert">Couldn't load episodes. Reselect the season to retry.</p> : !episodes ? <p role="status">Loading episodes…</p> : episodes.length ? <div className="simple-episodes">{episodes.map(item => <div key={item.number} className="space-y-2"><button onClick={() => find(sourceIntent(title, season, item.number))} aria-label={`Watch episode ${item.number}: ${item.name}`}><span className="text-orange-400"><Play className="h-5 w-5" /></span><span><strong className="block text-sm text-white">{item.number}. {item.name}</strong><span className="mt-1 line-clamp-2 block text-xs text-neutral-400">{item.overview}</span></span></button>{download && <Button variant="outline" size="sm" aria-label={`Télécharger l’épisode ${item.number} : ${item.name}`} onClick={() => download(sourceIntent(title, season, item.number))}><Download />Télécharger cet épisode</Button>}</div>)}</div> : <p>No episodes are available for this season.</p>}
+    {error ? <p role="alert">Couldn't load episodes. Reselect the season to retry.</p> : !episodes ? <p role="status">Loading episodes…</p> : episodes.length ? <div className="simple-episodes">{episodes.map(item => <div key={item.number} className="space-y-2"><button onClick={() => find(sourceIntent(title, season, item.number, item.runtimeMinutes))} aria-label={`Watch episode ${item.number}: ${item.name}`}><span className="text-orange-400"><Play className="h-5 w-5" /></span><span><strong className="block text-sm text-white">{item.number}. {item.name}</strong><span className="mt-1 line-clamp-2 block text-xs text-neutral-400">{item.overview}</span></span></button>{download && <Button variant="outline" size="sm" aria-label={`Télécharger l’épisode ${item.number} : ${item.name}`} onClick={() => download(sourceIntent(title, season, item.number, item.runtimeMinutes))}><Download />Télécharger cet épisode</Button>}</div>)}</div> : <p>No episodes are available for this season.</p>}
   </div>;
   return <div className="space-y-3">
     {error ? <p role="alert">{error} Reselect the season to retry.</p> : !episodes ? <p role="status">Loading episodes…</p> : <label className="flex flex-wrap items-center gap-3 text-sm">Episode<select className={`${field} max-w-full`} value={episode} onChange={e => setEpisode(e.target.value)}><option value="">Whole season / season pack</option>{episodes.map(e => <option key={e.number} value={e.number}>{e.number}. {e.name}</option>)}</select></label>}
     {selected && <p className="text-sm text-neutral-400">{selected.airDate && `${selected.airDate} · `}{selected.overview}</p>}
-    <Button className="bg-orange-600 text-white hover:bg-orange-700" onClick={() => find(sourceIntent(title, season, episode ? Number(episode) : undefined))}>Find sources</Button>
-    {download && episode && <Button variant="outline" onClick={() => download(sourceIntent(title, season, Number(episode)))}><Download />Télécharger cet épisode</Button>}
+    <Button className="bg-orange-600 text-white hover:bg-orange-700" onClick={() => find(sourceIntent(title, season, episode ? Number(episode) : undefined, selected?.runtimeMinutes))}>Find sources</Button>
+    {download && episode && <Button variant="outline" onClick={() => download(sourceIntent(title, season, Number(episode), selected?.runtimeMinutes))}><Download />Télécharger cet épisode</Button>}
   </div>;
 }

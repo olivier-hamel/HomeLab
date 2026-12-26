@@ -15,7 +15,7 @@ import useTvNavigation from "./components/useTvNavigation";
 import { hasNativeVideoPlayer, isNativeApp } from "./native";
 import AccountControls from "./components/AccountControls";
 
-const buildTag = "2026.09.10-native-4";
+const buildTag = "1.5.0";
 
 const sections = [
   { id: "home", icon: House, label: "Accueil", component: Home },

@@ -17,8 +17,21 @@ En mode avancé, chaque vidéo du torrent et le lecteur proposent aussi cette ac
 La section **Téléchargements** dans Cinéma et le dossier **Films et séries
 téléchargés** dans Bibliothèque affichent la même liste pour le compte HomeLab
 connecté. Ils permettent de suivre la progression, reprendre un transfert interrompu,
-regarder un fichier terminé ou le supprimer. Les profils cinéma continuent de gérer
-l’historique; les téléchargements appartiennent au compte connecté.
+regarder une vidéo pendant le téléchargement ou supprimer le fichier. Chaque profil
+cinéma conserve sa position de lecture et son décalage de sous-titres.
+
+Dès que le serveur a enregistré le début de la vidéo, **Commencer plus tôt**
+permet de lancer la lecture. Le bouton devient **Regarder maintenant** avec environ
+deux minutes d’avance. Cette estimation utilise la part du fichier enregistrée et
+la durée de lecture ou celle du catalogue. Sans durée connue, la suggestion est de
+90 Mo, soit environ deux minutes à 6 Mbit/s. Le débit réel peut varier.
+
+Le lecteur lit le début du fichier sur disque. S’il rattrape le téléchargement,
+il attend jusqu’à huit secondes que de nouveaux octets arrivent. En cas d’attente
+prolongée ou de saut au-delà du contenu enregistré, il demande à TorrServer les
+passages manquants par blocs de 4 Mio maximum. Cette fonction dépend des pairs
+disponibles. Le téléchargement continue dans l’ordre et la lecture se poursuit
+sans redémarrage à la fin du transfert.
 
 Les fichiers restent sur le serveur jusqu’à une suppression explicite. Fermer la page
 ne coupe pas le transfert. Une file SQLite persistante traite jusqu’à trois vidéos
@@ -29,14 +42,14 @@ jusqu’à trois reprises automatiques, espacées de 10 secondes, depuis les oct
 conservés. Les téléchargements tolèrent 3 minutes sans données; la lecture conserve son
 délai de 45 secondes. Après épuisement des reprises, une erreur conserve le fichier partiel
 pour le bouton **Reprendre**. Les erreurs disque et les réponses invalides ne sont pas
-relancées automatiquement. Les téléchargements incomplets ne sont jamais proposés à la lecture.
+relancées automatiquement. Un transfert en attente ou en erreur ne peut pas être lu.
 La suppression d’un transfert actif annule celui-ci et retire également ses octets partiels.
 Les échecs définitifs écrivent une entrée `media.download.failed` dans les journaux du
 backend, avec la catégorie d’erreur, le code système éventuel et les octets conservés.
 
-Quand un film ou un épisode exact est déjà prêt, la lecture automatique du catalogue
-utilise le fichier conservé. **Regarder** dans les téléchargements fonctionne également
-sans TMDB, Prowlarr ou TorrServer. La lecture utilise le serveur HomeLab avec les
+Pour un même film ou épisode, la lecture automatique du catalogue privilégie le
+fichier terminé, puis le transfert en cours. Pour les fichiers terminés, **Regarder**
+fonctionne sans TMDB, Prowlarr ou TorrServer. La lecture utilise le serveur HomeLab avec les
 requêtes HTTP Range pour naviguer dans la vidéo; FFmpeg peut toujours convertir les
 formats incompatibles. Les sous-titres en ligne et locaux restent disponibles; les
 fichiers de sous-titres du torrent ne sont pas conservés avec la vidéo.

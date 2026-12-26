@@ -100,7 +100,7 @@ export default function Playback({ source, search, close, simple = false, downlo
     {status && status.files.length > 0 && <>
       <p className="text-xs text-neutral-400">{status.files.length} files · {videos.length} video candidates. Extensions are hints; they do not establish codec compatibility.</p>
       <div className="max-h-72 space-y-2 overflow-y-auto rounded border border-neutral-700 p-2" aria-label="Torrent files">
-        {status.files.map(file => <div key={file.id} className="flex flex-col gap-2 rounded bg-neutral-950 p-3 sm:flex-row sm:items-center sm:justify-between"><div className="min-w-0"><p className="break-words text-sm text-neutral-200">{file.path}</p><p className="mt-1 text-xs text-neutral-500">{bytes(file.size)} · {file.kind}{file.sample ? " · SAMPLE" : ""}</p></div>{file.kind === "video" && <div className="flex flex-wrap gap-2"><Button variant="outline" className="shrink-0" disabled={task.busy} onClick={() => { void task.run(signal => mediaApi<Selection>("select", signal, { id: status.id, fileId: file.id }), setSelection, 20_000); }}>Choose {file.sample ? "sample" : "video"}</Button><Button variant="outline" disabled={task.busy || !!status.downloaded} onClick={() => { void task.run(async signal => { const selected = await mediaApi<Selection>("select", signal, { id: status.id, fileId: file.id }); return mediaApi("downloads", signal, { id: selected.id, intent: search }); }, notifyQueued, 30_000); }}><Download />Télécharger sur le serveur</Button></div>}</div>)}
+        {status.files.map(file => <div key={file.id} className="flex flex-col gap-2 rounded bg-neutral-950 p-3 sm:flex-row sm:items-center sm:justify-between"><div className="min-w-0"><p className="break-words text-sm text-neutral-200">{file.path}</p><p className="mt-1 text-xs text-neutral-500">{bytes(file.size)} · {file.kind}{file.sample ? " · SAMPLE" : ""}</p></div>{file.kind === "video" && <div className="flex flex-wrap gap-2"><Button variant="outline" className="shrink-0" disabled={task.busy} onClick={() => { void task.run(signal => mediaApi<Selection>("select", signal, { id: status.id, fileId: file.id }), setSelection, 20_000); }}>Choose {file.sample ? "sample" : "video"}</Button><Button variant="outline" disabled={task.busy || !!status.downloadId} onClick={() => { void task.run(async signal => { const selected = await mediaApi<Selection>("select", signal, { id: status.id, fileId: file.id }); return mediaApi("downloads", signal, { id: selected.id, intent: search }); }, notifyQueued, 30_000); }}><Download />Télécharger sur le serveur</Button></div>}</div>)}
       </div>
       {!videos.length && <p role="alert">No recognized video files. Choose another torrent. Subtitles and other files are listed for identification only.</p>}
     </>}
@@ -141,8 +141,8 @@ function Player({ selection, initial, search, close, simple = false, nativeSessi
   const latestSubtitleOffset = useRef(subtitleOffset);
   const task = useMediaTask();
   const downloadTask = useMediaTask();
-  const [saved, setSaved] = useState(!!initial.downloaded);
-  const saveDownload = <div className="space-y-2">{!initial.downloaded && <Button variant="outline" disabled={downloadTask.busy} onClick={() => { void downloadTask.run(signal => mediaApi<{ download: MediaDownload }>("downloads", signal, { id: selection.id, intent: search }), () => { setNotice("Téléchargement ajouté. Le fichier restera sur le serveur jusqu’à sa suppression."); window.dispatchEvent(new Event("homelab:downloads-changed")); }, 30_000); }}><Download />{downloadTask.busy ? "Ajout…" : "Télécharger sur le serveur"}</Button>}{downloadTask.error && <p role="alert" className="text-sm text-orange-400">{downloadTask.error}</p>}</div>;
+  const [saved, setSaved] = useState(!!initial.downloadId);
+  const saveDownload = <div className="space-y-2">{!initial.downloadId && <Button variant="outline" disabled={downloadTask.busy} onClick={() => { void downloadTask.run(signal => mediaApi<{ download: MediaDownload }>("downloads", signal, { id: selection.id, intent: search }), () => { setNotice("Téléchargement ajouté. Le fichier restera sur le serveur jusqu’à sa suppression."); window.dispatchEvent(new Event("homelab:downloads-changed")); }, 30_000); }}><Download />{downloadTask.busy ? "Ajout…" : "Télécharger sur le serveur"}</Button>}{downloadTask.error && <p role="alert" className="text-sm text-orange-400">{downloadTask.error}</p>}</div>;
   const failedOnce = useRef(false);
   const historyRecorded = useRef(false);
   const initialResume = useRef(Math.max(0, resumeAt ?? downloadResumePosition(initial.playbackState)));
@@ -201,6 +201,9 @@ function Player({ selection, initial, search, close, simple = false, nativeSessi
     historyRecorded.current = true;
     void recordWatchHistory(selection.id, search).catch(() => { historyRecorded.current = false; });
   };
+  const downloadError = initial.downloadId && !initial.downloaded
+    ? "Lecture interrompue. Vérifie le téléchargement ou attends que plus de vidéo soit disponible, puis réessaie."
+    : initial.downloadId ? "Impossible de lire ce fichier. Réessaie la lecture." : null;
   const fail = () => {
     if (!simple || isResume || failedOnce.current) return;
     failedOnce.current = true;
@@ -308,7 +311,7 @@ function Player({ selection, initial, search, close, simple = false, nativeSessi
         const blocked = e instanceof Error && e.name === "NotAllowedError";
         if (hasNativeVideoPlayer()) void nativePlayerStatus(e instanceof Error ? e.message : "This source could not play. Try another source.", true);
         setState(blocked ? "ready" : "failed");
-        setError(blocked ? "Ready to watch. Press Play to start." : simple && isResume ? "Resume couldn't start. Retry playback or choose another source." : simple ? "This version couldn't play. Trying another…" : e instanceof Error ? e.message : "Playback could not start. Retry or use an external player.");
+        setError(blocked ? "Ready to watch. Press Play to start." : downloadError ?? (simple && isResume ? "Resume couldn't start. Retry playback or choose another source." : simple ? "This version couldn't play. Trying another…" : e instanceof Error ? e.message : "Playback could not start. Retry or use an external player."));
         if (!blocked) fail();
       }
     } finally { if (preparing.current === controller) starting.current = false; }
@@ -421,7 +424,11 @@ function Player({ selection, initial, search, close, simple = false, nativeSessi
     void target?.requestFullscreen().catch(() => setNotice("Use the native player fullscreen control on this device."));
   };
   const shareUrl = share ? new URL(share.path, window.location.origin).href : "";
-  const cacheProgress = !initial.downloaded && (state === "checking format" || state === "buffering") ? <CacheProgress stats={stats} /> : null;
+  const cacheProgress = !stats.downloaded && (state === "checking format" || state === "buffering")
+    ? stats.downloadId
+      ? <p className="text-center text-sm text-neutral-400">Téléchargement en cours · {bytes(stats.downloadedBytes)} / {bytes(selection.file.size)}</p>
+      : <CacheProgress stats={stats} />
+    : null;
   const videoElement = <video ref={video} controls={tvMode || hasNativeVideoPlayer()} playsInline preload="none" aria-label="Selected video" className="aspect-video w-full rounded bg-black"
       onLoadedMetadata={() => { const element = video.current; if (element && pendingDirectSeek.current) { element.currentTime = Math.min(pendingDirectSeek.current, Math.max(0, element.duration - 1)); pendingDirectSeek.current = 0; } }}
       onDurationChange={() => { const value = video.current?.duration; if (value && Number.isFinite(value)) { setNativeDuration(value); latestDuration.current = prepared?.duration ?? value; } }}
@@ -433,7 +440,7 @@ function Player({ selection, initial, search, close, simple = false, nativeSessi
         if (event.currentTarget.error?.code === MediaError.MEDIA_ERR_NETWORK && !initial.downloaded) { reconnect(); return; }
         initialResume.current = latestPosition.current;
         setState("failed");
-        setError(simple && isResume ? "Resume couldn't start. Retry playback or choose another source." : simple ? "This version couldn't play. Trying another…" : "Playback was interrupted or the browser could not decode the prepared stream. Retry, choose another file, or use an external player.");
+        setError(downloadError ?? (simple && isResume ? "Resume couldn't start. Retry playback or choose another source." : simple ? "This version couldn't play. Trying another…" : "Playback was interrupted or the browser could not decode the prepared stream. Retry, choose another file, or use an external player."));
         fail();
       }} />;
   const playerControls = <>
@@ -454,6 +461,7 @@ function Player({ selection, initial, search, close, simple = false, nativeSessi
       <LoaderCircle className="h-10 w-10 animate-spin text-orange-400" aria-hidden="true" />
       <p role="status">{error || (state === "playing" ? "Playing in the fullscreen player" : "Getting your video ready…")}</p>
       {cacheProgress}
+      {initial.downloadId && state === "failed" && <Button onClick={() => { void start(); }}><RefreshCw />Réessayer</Button>}
       <Button variant="ghost" onClick={close}>Cancel</Button>
     </div>
   </div>;
@@ -467,7 +475,7 @@ function Player({ selection, initial, search, close, simple = false, nativeSessi
     subtitles={<Subtitles video={video} playbackId={selection.id} files={stats.files} filename={selection.file.path} search={search} timelineStart={timelineStart} initialOffset={subtitleOffset} onOffsetChange={rememberSubtitleOffset} compact customDisplay englishEnabled={englishEnabled} onEnglishChange={onEnglishChange} onNativeSubtitleChange={setNativeSubtitle} />}
     options={<>
       <div className="cinema-option-actions">
-        <Button variant="outline" disabled={downloadTask.busy || saved} onClick={() => { void downloadTask.run(signal => mediaApi<{ download: MediaDownload }>("downloads", signal, { id: selection.id, intent: search }), () => { setSaved(true); setNotice("Added to downloads. Your video will be saved on HomeLab."); window.dispatchEvent(new Event("homelab:downloads-changed")); }, 30_000); }}><Download />{saved ? "Saved on HomeLab" : downloadTask.busy ? "Adding to downloads…" : "Save on HomeLab"}</Button>
+        <Button variant="outline" disabled={downloadTask.busy || saved} onClick={() => { void downloadTask.run(signal => mediaApi<{ download: MediaDownload }>("downloads", signal, { id: selection.id, intent: search }), () => { setSaved(true); setNotice("Added to downloads. Your video will be saved on HomeLab."); window.dispatchEvent(new Event("homelab:downloads-changed")); }, 30_000); }}><Download />{stats.downloadId && !stats.downloaded ? "Downloading on HomeLab" : saved ? "Saved on HomeLab" : downloadTask.busy ? "Adding to downloads…" : "Save on HomeLab"}</Button>
         {onNext && <Button variant="outline" onClick={() => onNext(latestPosition.current)}><RefreshCw />Try another version</Button>}
         {downloadTask.error && <p role="alert" className="text-xs text-rose-300">{downloadTask.error}</p>}
       </div>
