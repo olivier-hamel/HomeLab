@@ -32,25 +32,28 @@ final class RemoteBridgeWebViewClient extends BridgeWebViewClient {
         super(bridge);
         this.bridge = bridge;
         Log.i(TAG, "APK " + BuildConfig.VERSION_NAME + " WebView=" + bridge.getWebView().getSettings().getUserAgentString());
+        // WebView 152 can snapshot document-start scripts before calling
+        // shouldOverrideUrlLoading. Register the saved origin on cold start.
+        prepareRemoteBridge(null);
     }
 
     private static String origin(Uri uri) {
         return uri.buildUpon().path(null).clearQuery().fragment(null).build().toString();
     }
 
-    private void prepareRemoteBridge(Uri destination) {
+    private boolean prepareRemoteBridge(Uri destination) {
         // Capacitor 6.2.2 installs DOCUMENT_START_SCRIPT only for the local app URL,
         // then disables the HTML injector, including for allowNavigation hosts.
         // Register before navigation: onPageFinished is too late for module startup.
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return;
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return false;
         String saved = bridge.getContext().getSharedPreferences("CapacitorStorage", 0).getString("homelab-server-url", null);
-        if (saved == null) return;
+        if (saved == null) return false;
         Uri server = Uri.parse(saved);
         String scheme = server.getScheme();
-        if (!("http".equals(scheme) || "https".equals(scheme)) || server.getHost() == null) return;
+        if (!("http".equals(scheme) || "https".equals(scheme)) || server.getHost() == null) return false;
         String selectedOrigin = origin(server);
-        if (!selectedOrigin.equals(origin(destination)) || selectedOrigin.equals(origin(Uri.parse(bridge.getLocalUrl())))) return;
-        if (selectedOrigin.equals(injectedOrigin)) return;
+        if (destination != null && !selectedOrigin.equals(origin(destination))) return false;
+        if (selectedOrigin.equals(origin(Uri.parse(bridge.getLocalUrl()))) || selectedOrigin.equals(injectedOrigin)) return false;
 
         try {
             // Export the built-in plugins and every application plugin used by this shell.
@@ -69,22 +72,31 @@ final class RemoteBridgeWebViewClient extends BridgeWebViewClient {
             remoteScript = next;
             injectedOrigin = selectedOrigin;
             Log.i(TAG, "Registered remote bridge for " + selectedOrigin);
+            return true;
         } catch (Exception error) {
             Log.e(TAG, "Could not register remote bridge for " + selectedOrigin, error);
+            return false;
         }
+    }
+
+    private boolean openNewServer(WebView view, Uri destination) {
+        // First setup or a changed address. Restart just this navigation after
+        // registration so the very first page also gets the native plugins.
+        if (!prepareRemoteBridge(destination)) return false;
+        view.post(() -> view.loadUrl(destination.toString()));
+        return true;
     }
 
     @Override
     public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-        if (request.isForMainFrame()) prepareRemoteBridge(request.getUrl());
-        return super.shouldOverrideUrlLoading(view, request);
+        return super.shouldOverrideUrlLoading(view, request) ||
+            (request.isForMainFrame() && "GET".equals(request.getMethod()) && openNewServer(view, request.getUrl()));
     }
 
     @Override
     @SuppressWarnings("deprecation")
     public boolean shouldOverrideUrlLoading(WebView view, String url) {
-        prepareRemoteBridge(Uri.parse(url));
-        return super.shouldOverrideUrlLoading(view, url);
+        return super.shouldOverrideUrlLoading(view, url) || openNewServer(view, Uri.parse(url));
     }
 
     @Override
