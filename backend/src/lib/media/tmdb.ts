@@ -37,10 +37,10 @@ export class Tmdb {
     const data = await this.get(`${kind}/${id}`, { append_to_response: "external_ids,alternative_titles", language: "en-US" }, signal);
     const ids = record(data.external_ids);
     const alternatives = record(data.alternative_titles);
-    return { ...normalize(data, kind), originalTitle: string(data.original_title || data.original_name), alternativeTitles: [...new Set(list(alternatives.titles || alternatives.results).map(v => string(record(v).title)).filter(Boolean))].slice(0, 40), companies: list(data.production_companies).slice(0, 20).map(v => string(record(v).name)).filter(Boolean), availability: "metadata-only", imdbId: /^tt\d+$/.test(string(ids.imdb_id || data.imdb_id)) ? string(ids.imdb_id || data.imdb_id) : null, tvdbId: count(ids.tvdb_id), seasons: list(data.seasons).slice(0, 200).map(v => { const s = record(v); return { number: integer(s.season_number, 0, 1000), name: string(s.name), episodes: count(s.episode_count) }; }) };
+    return { ...normalize(data, kind), runtimeMinutes: count(data.runtime), originalTitle: string(data.original_title || data.original_name), alternativeTitles: [...new Set(list(alternatives.titles || alternatives.results).map(v => string(record(v).title)).filter(Boolean))].slice(0, 40), companies: list(data.production_companies).slice(0, 20).map(v => string(record(v).name)).filter(Boolean), availability: "metadata-only", imdbId: /^tt\d+$/.test(string(ids.imdb_id || data.imdb_id)) ? string(ids.imdb_id || data.imdb_id) : null, tvdbId: count(ids.tvdb_id), seasons: list(data.seasons).slice(0, 200).map(v => { const s = record(v); return { number: integer(s.season_number, 0, 1000), name: string(s.name), episodes: count(s.episode_count) }; }) };
   }
   async season(id: number, season: number, signal: AbortSignal) {
     const data = await this.get(`tv/${id}/season/${season}`, { language: "en-US" }, signal);
-    return { episodes: list(data.episodes).slice(0, 1000).map(v => { const e = record(v); return { number: integer(e.episode_number), name: string(e.name), overview: string(e.overview, 6000), airDate: string(e.air_date) }; }) };
+    return { episodes: list(data.episodes).slice(0, 1000).map(v => { const e = record(v); return { number: integer(e.episode_number), runtimeMinutes: count(e.runtime), name: string(e.name), overview: string(e.overview, 6000), airDate: string(e.air_date) }; }) };
   }
 }

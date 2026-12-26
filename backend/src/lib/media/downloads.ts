@@ -9,7 +9,7 @@ import { envNumber, hash, integer, kind, MediaError, query, record, string } fro
 import { TorrServer, type TorrentFile } from "./torrserver.ts";
 
 export type DownloadIntent = {
-  query: string; label?: string;
+  query: string; label?: string; runtimeMinutes?: number;
   context?: { kind: "movie" | "tv"; tmdbId: number; imdbId?: string; tvdbId?: number; season?: number; episode?: number };
   media?: { id: number; kind: "movie" | "tv"; title: string; year: string; poster: string | null };
   movie?: { id: number; title: string; year: string; poster: string | null };
@@ -24,6 +24,7 @@ function identifier(value: string) {
 export function downloadIntent(value: unknown, fallback: string): DownloadIntent {
   const input = record(value), media = record(input.media ?? input.movie), context = record(input.context ?? input.target);
   const result: DownloadIntent = { query: input.query ? query(input.query) : string(fallback, 250), label: string(input.label || fallback, 300) };
+  if (typeof input.runtimeMinutes === "number" && Number.isInteger(input.runtimeMinutes) && input.runtimeMinutes > 0 && input.runtimeMinutes <= 10080) result.runtimeMinutes = input.runtimeMinutes;
   if (media.id && context.tmdbId) {
     const mediaKind = kind(media.kind ?? "movie"), id = integer(media.id, 1, 100_000_000);
     if (kind(context.kind) !== mediaKind || integer(context.tmdbId, 1, 100_000_000) !== id) throw new MediaError("input", "Les informations du titre ne correspondent pas.", 400);
@@ -91,6 +92,11 @@ export class MediaDownloads {
     if (!row || row.username !== username || row.state === "deleting") throw new MediaError("not_found", "Ce téléchargement n’est plus disponible.", 404);
     return row;
   }
+  private playable(username: string, id: string) {
+    const row = this.get(username, id);
+    if (row.state !== "ready" && !(row.state === "downloading" && row.downloadedBytes > 0)) throw new MediaError("pending", "Ce téléchargement n’est pas encore prêt.", 409);
+    return row;
+  }
   list(username: string, profile = username): MediaDownload[] {
     return this.storage().prepare("SELECT id FROM downloads WHERE username = ? AND state != 'deleting' ORDER BY rowid DESC").all(username).map(row => ({ ...publicDownload(this.get(username, String(row.id))), playbackState: this.playbackState(username, String(row.id), profile) }));
   }
@@ -100,7 +106,7 @@ export class MediaDownloads {
     return row ? { playbackPositionSeconds: Number(row.position), durationSeconds: Number(row.duration), subtitleOffsetSeconds: Number(row.subtitle_offset), completed: !!row.completed, updatedAt: String(row.updated_at) } : undefined;
   }
   savePlaybackState(username: string, id: string, profile: string, value: unknown) {
-    if (this.get(username, id).state !== "ready") throw new MediaError("pending", "Ce téléchargement n’est pas encore prêt.", 409);
+    this.playable(username, id);
     const input = record(value), columns: string[] = [], values: (string | number)[] = [];
     if (input.playbackPositionSeconds !== undefined || input.durationSeconds !== undefined) {
       const position = input.playbackPositionSeconds, duration = input.durationSeconds;
@@ -315,19 +321,21 @@ export class MediaDownloads {
     } catch (error) { db.exec("ROLLBACK"); throw error; }
   }
   status(username: string, id: string, profile = username) {
-    const row = this.get(username, id);
-    if (row.state !== "ready") throw new MediaError("pending", "Ce téléchargement n’est pas encore prêt.", 409);
-    return { hash: `local:${username}:${row.id}`, title: row.title, state: "ready", files: [row.file], downloaded: true, downloadId: id, playbackState: this.playbackState(username, id, profile), downloadSpeed: null, connectedPeers: null, downloadedBytes: row.totalBytes, completedBytes: row.totalBytes, preloadBytes: row.totalBytes, preloadTarget: row.totalBytes };
+    const row = this.playable(username, id);
+    return { hash: `local:${username}:${row.id}`, title: row.title, state: row.state, files: [row.file], downloaded: row.state === "ready", downloadId: id, playbackState: this.playbackState(username, id, profile), downloadSpeed: null, connectedPeers: null, downloadedBytes: row.downloadedBytes, completedBytes: row.downloadedBytes, preloadBytes: row.downloadedBytes, preloadTarget: row.totalBytes };
   }
   async stream(source: string, file: TorrentFile, request: Request): Promise<Response> {
     const match = /^local:([^:]+):([0-9a-f-]{36})$/.exec(source);
     if (!match) throw new MediaError("input", "Fichier local invalide.", 400);
-    const row = this.get(match[1], match[2]);
-    if (row.state !== "ready" || row.file.id !== file.id) throw new MediaError("pending", "Ce téléchargement n’est pas encore prêt.", 409);
-    let info;
-    try { info = await stat(this.path(row.id)); } catch { throw new MediaError("not_found", "Le fichier téléchargé est absent du serveur.", 404); }
-    if (info.size !== row.totalBytes) throw new MediaError("download", "Le fichier conservé est incomplet.", 409);
-    const size = info.size, etag = `"${row.id}"`;
+    const row = this.playable(match[1], match[2]);
+    if (row.file.id !== file.id) throw new MediaError("not_found", "Fichier introuvable.", 404);
+    // Advertise a stable size and ETag, even for tail index requests during a download.
+    const size = row.totalBytes, etag = `"${row.id}"`;
+    if (row.state === "ready") {
+      let info;
+      try { info = await stat(this.path(row.id)); } catch { throw new MediaError("not_found", "Le fichier téléchargé est absent du serveur.", 404); }
+      if (info.size !== size) throw new MediaError("download", "Le fichier conservé est incomplet.", 409);
+    }
     const extension = /\.([a-z0-9]+)$/i.exec(file.path)?.[1].toLowerCase();
     const mime: Record<string, string> = { mp4: "video/mp4", m4v: "video/mp4", webm: "video/webm", mkv: "video/x-matroska", mov: "video/quicktime", avi: "video/x-msvideo", ts: "video/mp2t" };
     const headers = new Headers({ "Content-Type": mime[extension ?? ""] || "application/octet-stream", "Accept-Ranges": "bytes", "Content-Length": String(size), ETag: etag, "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", "Content-Disposition": "inline", "Content-Security-Policy": "sandbox; default-src 'none'" });
@@ -346,8 +354,111 @@ export class MediaDownloads {
       status = 206; headers.set("Content-Range", `bytes ${start}-${end}/${size}`); headers.set("Content-Length", String(end - start + 1));
     }
     if (request.method === "HEAD") return new Response(null, { status, headers });
+    if (row.state === "downloading") return new Response(this.progressiveStream(row, start, end, request.signal), { status, headers });
     const input = createReadStream(/* turbopackIgnore: true */ this.path(row.id), { start, end, signal: request.signal });
     return new Response(Readable.toWeb(input) as ReadableStream<Uint8Array>, { status, headers });
+  }
+  private progressiveStream(row: Stored, start: number, end: number, signal: AbortSignal) {
+    // A viewer can disconnect or seek without cancelling the independent writer.
+    const viewer = new AbortController();
+    const chunks = this.readGrowingFile(row, start, end, viewer.signal);
+    const stop = async () => {
+      signal.removeEventListener("abort", abort);
+      viewer.abort();
+      await chunks.return();
+    };
+    const abort = () => { void stop().catch(() => {}); };
+    return new ReadableStream<Uint8Array>({
+      start() {
+        signal.throwIfAborted();
+        signal.addEventListener("abort", abort, { once: true });
+      },
+      async pull(controller) {
+        try {
+          const next = await chunks.next();
+          signal.throwIfAborted();
+          if (next.done) { signal.removeEventListener("abort", abort); controller.close(); }
+          else controller.enqueue(next.value);
+        } catch (error) { signal.removeEventListener("abort", abort); throw error; }
+      },
+      cancel: stop,
+    }, { highWaterMark: 0 });
+  }
+  private async *readGrowingFile(row: Stored, start: number, end: number, signal: AbortSignal) {
+    // The open descriptor follows the atomic rename. If the rename won the race
+    // before the first pull, open the completed file instead.
+    const handle = await open(this.path(row.id, true), "r").catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return open(this.path(row.id), "r");
+    });
+    try {
+      let position = start, waitingSince = 0, checkAt = 0;
+      while (position <= end) {
+        signal.throwIfAborted();
+        if (Date.now() >= checkAt) {
+          this.playable(row.username, row.id);
+          checkAt = Date.now() + 1000;
+        }
+        const { size } = await handle.stat();
+        if (position < size) {
+          const buffer = Buffer.allocUnsafe(Math.min(256 * 1024, end - position + 1, size - position));
+          const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+          if (bytesRead) {
+            position += bytesRead; waitingSince = 0;
+            yield buffer.subarray(0, bytesRead);
+          }
+          continue;
+        }
+        // A temporary EOF is normal. Give the writer time to append before
+        // falling back to the network. A seek beyond the prefix skips this wait.
+        waitingSince ||= Date.now();
+        if (position === size && Date.now() - waitingSince < 8000) {
+          await delay(250, undefined, { signal });
+          continue;
+        }
+        const last = Math.min(end, position + 4 * 1024 * 1024 - 1);
+        // The writer may overtake a stalled seek. Stop that request and resume
+        // from the exact next byte on disk, even in the middle of a range.
+        const seek = new AbortController();
+        const check = setInterval(() => {
+          try {
+            if (this.playable(row.username, row.id).downloadedBytes > position) seek.abort();
+          } catch { seek.abort(); }
+        }, 1000);
+        try {
+          for await (const chunk of this.readMissingRange(row, position, last, AbortSignal.any([signal, seek.signal]))) {
+            position += chunk.length;
+            yield chunk;
+          }
+        } catch (error) {
+          signal.throwIfAborted();
+          this.playable(row.username, row.id);
+          if ((await handle.stat()).size <= position) throw error;
+        } finally { clearInterval(check); }
+        waitingSince = 0;
+      }
+    } finally { await handle.close(); }
+  }
+  private async *readMissingRange(row: Stored, start: number, end: number, signal: AbortSignal) {
+    // Never append random seeks to the sequential download. Recheck disk after
+    // each bounded range so playback switches back as soon as it catches up.
+    signal.throwIfAborted();
+    const headers = { Range: `bytes=${start}-${end}` };
+    const response = await this.torrents.stream(row.hash, row.file, new Request("http://localhost/seek", { headers, signal }));
+    const reader = response.body?.getReader();
+    const invalid = () => new MediaError("stream_interrupted", "La portion demandée de la vidéo est indisponible.", 502);
+    try {
+      if (!reader || response.status !== 206 || response.headers.get("content-range") !== `bytes ${start}-${end}/${row.totalBytes}` ||
+        (response.headers.has("content-length") && Number(response.headers.get("content-length")) !== end - start + 1)) throw invalid();
+      let remaining = end - start + 1;
+      while (remaining > 0) {
+        signal.throwIfAborted();
+        const { done, value } = await reader.read();
+        if (done || value.length > remaining) throw invalid();
+        remaining -= value.length;
+        yield value;
+      }
+    } finally { await reader?.cancel().catch(() => {}); }
   }
   async close() {
     this.stopping = true; clearInterval(this.timer); this.timer = undefined;

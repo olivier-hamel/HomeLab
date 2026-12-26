@@ -1,18 +1,33 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { sourceIntent, sourceSearchIntent, sortSources, bytes, sourceFingerprint, recommendedSources, loadDismissedSources, saveDismissedSources, automaticSources, mainVideo, matchingDownload } from '../src/lib/media.ts';
+import { sourceIntent, sourceSearchIntent, sortSources, bytes, sourceFingerprint, recommendedSources, loadDismissedSources, saveDismissedSources, automaticSources, mainVideo, matchingDownload, canPlayDownload, downloadBuffer } from '../src/lib/media.ts';
 
-test('local playback chooses only ready downloads for the same movie or exact episode', () => {
+test('local playback prefers ready files and can start an active download for the same movie or exact episode', () => {
   const rows = [
-    { id: 'pending', state: 'downloading', intent: { context: { kind: 'movie', tmdbId: 5 } } },
+    { id: 'pending', state: 'downloading', downloadedBytes: 200, totalBytes: 500, intent: { context: { kind: 'movie', tmdbId: 5 } } },
     { id: 'movie', state: 'ready', intent: { context: { kind: 'movie', tmdbId: 5 } } },
     { id: 'episode', state: 'ready', intent: { context: { kind: 'tv', tmdbId: 5, season: 2, episode: 3 } } },
   ];
   assert.equal(matchingDownload(rows, { target: { kind: 'movie', tmdbId: 5 } }).id, 'movie');
+  assert.equal(matchingDownload([rows[0]], { target: { kind: 'movie', tmdbId: 5 } }).id, 'pending');
   assert.equal(matchingDownload(rows, { context: { kind: 'tv', tmdbId: 5, season: 2, episode: 3 } }).id, 'episode');
   assert.equal(matchingDownload(rows, { context: { kind: 'tv', tmdbId: 5, season: 1, episode: 3 } }), undefined);
   assert.equal(matchingDownload(rows, { context: { kind: 'tv', tmdbId: 5, season: 2 } }), undefined);
   assert.equal(matchingDownload(rows, { query: 'movie' }), undefined);
+});
+
+test('early play requires a nonempty active transfer and estimates the lead from the resume position', () => {
+  const movie = { state: 'downloading', downloadedBytes: 100, totalBytes: 6000, intent: { runtimeMinutes: 120 } };
+  assert.equal(canPlayDownload(movie), true);
+  for (const state of ['queued', 'error', 'deleting']) assert.equal(canPlayDownload({ ...movie, state }), false);
+  assert.equal(canPlayDownload({ ...movie, downloadedBytes: 0 }), false);
+  assert.equal(downloadBuffer(movie).recommended, true);
+  assert.equal(downloadBuffer({ ...movie, downloadedBytes: 99 }).recommended, false);
+  const resume = { ...movie, playbackState: { playbackPositionSeconds: 60, durationSeconds: 6000 } };
+  assert.equal(downloadBuffer(resume).recommended, false);
+  assert.match(downloadBuffer(resume).hint, /0:40/);
+  assert.equal(downloadBuffer({ ...resume, downloadedBytes: 180 }).recommended, true);
+  assert.equal(downloadBuffer({ ...movie, intent: {}, downloadedBytes: 90_000_000, totalBytes: 1e9 }).recommended, true);
 });
 
 test('automatic playback respects AI order and never starts uncertain, wrong, duplicate or dismissed releases', () => {
@@ -44,6 +59,8 @@ test('season packs choose the requested episode even when another is larger, and
 
 test('catalogue details create editable title/year or SxxExx queries without implying a source', () => {
   const title = { id: 4, title: 'Authorized title', year: '2008', kind: 'movie', imdbId: 'tt123', tvdbId: null, poster: null };
+  assert.equal(sourceIntent({ ...title, runtimeMinutes: 120 }).runtimeMinutes, 120);
+  assert.equal(sourceIntent({ ...title, kind: 'tv' }, 2, 3, 42).runtimeMinutes, 42);
   assert.equal(sourceIntent(title).query, 'Authorized title 2008');
   assert.deepEqual(sourceIntent(title).media, { id: 4, kind: 'movie', title: 'Authorized title', year: '2008', poster: null });
   const episode = sourceIntent({ ...title, kind: 'tv', tvdbId: 50 }, 2, 3);

@@ -2,11 +2,11 @@ import type { AccountName } from "./accounts";
 
 export type Kind = "movie" | "tv";
 export type Title = { id: number; kind: Kind; title: string; year: string; overview: string; poster: string | null };
-export type Details = Title & { imdbId: string | null; tvdbId: number | null; rating: number | null; seasons: { number: number; name: string; episodes: number | null }[] };
+export type Details = Title & { runtimeMinutes?: number | null; imdbId: string | null; tvdbId: number | null; rating: number | null; seasons: { number: number; name: string; episodes: number | null }[] };
 export type SearchContext = { kind: Kind; imdbId?: string; tvdbId?: number; tmdbId?: number; season?: number; episode?: number };
 export type MovieSnapshot = { id: number; title: string; year: string; poster: string | null };
 export type MediaSnapshot = MovieSnapshot & { kind: Kind };
-export type SearchIntent = { query: string; context?: SearchContext; target?: Pick<SearchContext, "kind" | "tmdbId" | "season" | "episode">; label?: string; movie?: MovieSnapshot; media?: MediaSnapshot };
+export type SearchIntent = { query: string; runtimeMinutes?: number; context?: SearchContext; target?: Pick<SearchContext, "kind" | "tmdbId" | "season" | "episode">; label?: string; movie?: MovieSnapshot; media?: MediaSnapshot };
 export type ContinueWatchingMovie = { movieId: number; title: string; year: string; poster: string | null; query: string; context: SearchContext & { kind: "movie"; tmdbId: number }; playbackPositionSeconds: number; durationSeconds: number; updatedAt: string };
 export type Source = { id: string; title: string; size: number | null; seeders: number | null; leechers: number | null; peers: number | null; indexer: string; quality: string[]; match: string };
 export type Assessment = { id: string; identity: "match" | "uncertain" | "mismatch"; verdict: "good" | "unsure" | "sketchy"; reason: string; review?: string; method: "gemini" | "heuristic" };
@@ -17,14 +17,37 @@ export type DownloadPlaybackState = { playbackPositionSeconds: number; durationS
 export type TorrentStatus = { id: string; title: string; state: string; files: TorrentFile[]; downloaded?: boolean; downloadId?: string; playbackState?: DownloadPlaybackState; downloadSpeed: number | null; connectedPeers: number | null; downloadedBytes: number | null; completedBytes: number | null; preloadBytes: number | null; preloadTarget: number | null };
 export type MediaDownload = { id: string; title: string; file: TorrentFile; intent: SearchIntent; state: "queued" | "downloading" | "ready" | "error"; downloadedBytes: number; totalBytes: number; error: string; createdAt: string; updatedAt: string; playbackState?: DownloadPlaybackState };
 export type PlaybackSource = Source | string | { downloadId: string };
+export function canPlayDownload(download: MediaDownload): boolean {
+  return download.state === "ready" || (download.state === "downloading" && download.downloadedBytes > 0);
+}
+export function downloadBuffer(download: MediaDownload) {
+  // Byte position only approximates time in variable bitrate files. Before the
+  // first playback use the catalogue runtime, then prefer the player's clock.
+  const duration = download.playbackState?.durationSeconds || (download.intent.runtimeMinutes ?? 0) * 60;
+  const resume = downloadResumePosition(download.playbackState);
+  if (duration > 0) {
+    const seconds = Math.max(0, Math.floor(duration * download.downloadedBytes / download.totalBytes - resume));
+    const target = Math.min(120, Math.ceil(duration - resume));
+    return { recommended: seconds >= target, hint: seconds >= target
+      ? `Environ ${playbackTimestamp(seconds)} de vidéo en avance`
+      : `Environ ${playbackTimestamp(seconds)} en avance · ${playbackTimestamp(target)} conseillées pour éviter les pauses` };
+  }
+  // No runtime (for example a manual magnet). Show the byte target for
+  // two minutes at 6 Mbit/s without implying a measured duration.
+  const target = Math.min(download.totalBytes, 90_000_000);
+  return { recommended: download.downloadedBytes >= target, hint: download.downloadedBytes >= target
+    ? "La lecture peut commencer pendant le téléchargement."
+    : `Pour limiter les pauses, attends environ ${bytes(target)} avant de démarrer.` };
+}
 export function matchingDownload(downloads: MediaDownload[], intent: SearchIntent): MediaDownload | undefined {
   const target = intent.target ?? intent.context;
   if (!target?.tmdbId || (target.kind === "tv" && target.episode === undefined)) return;
-  return downloads.find(download => {
+  const matching = downloads.filter(download => {
     const saved = download.intent.target ?? download.intent.context;
-    return download.state === "ready" && saved?.kind === target.kind && saved.tmdbId === target.tmdbId &&
+    return canPlayDownload(download) && saved?.kind === target.kind && saved.tmdbId === target.tmdbId &&
       (target.kind === "movie" || (saved.season === target.season && saved.episode === target.episode));
   });
+  return matching.find(download => download.state === "ready") ?? matching.find(download => downloadBuffer(download).recommended) ?? matching[0];
 }
 export type Selection = { id: string; stream: string; file: TorrentFile };
 export type PlaybackOption = { id: string; mode: "direct" | "remux" | "transcode"; mime: string; container: string; video: "copy" | "h264" | "vp9"; audio: "copy" | "aac" | "opus" | "none" };
@@ -136,14 +159,14 @@ export async function recordWatchHistory(playbackId: string, intent: SearchInten
   if (!intent.media) return;
   await mediaApi("history", AbortSignal.timeout(15_000), { id: playbackId, media: intent.media, query: intent.query, context: intent.context, target: intent.target });
 }
-export function sourceIntent(title: Details, season?: number, episode?: number): SearchIntent {
+export function sourceIntent(title: Details, season?: number, episode?: number, runtimeMinutes = title.runtimeMinutes): SearchIntent {
   const suffix = season === undefined ? title.kind === "movie" ? title.year : "" : `S${String(season).padStart(2, "0")}${episode === undefined ? "" : `E${String(episode).padStart(2, "0")}`}`;
   const target = { kind: title.kind, tmdbId: title.id, ...(season === undefined ? {} : { season }), ...(episode === undefined ? {} : { episode }) };
   const media = { id: title.id, kind: title.kind, title: title.title, year: title.year, poster: title.poster };
-  return { query: `${title.title} ${suffix}`.trim(), label: `${title.title} ${suffix}`.trim(), target, context: { ...target, ...(title.imdbId ? { imdbId: title.imdbId } : {}), ...(title.tvdbId ? { tvdbId: title.tvdbId } : {}) }, media, ...(title.kind === "movie" ? { movie: media } : {}) };
+  return { ...(runtimeMinutes ? { runtimeMinutes } : {}), query: `${title.title} ${suffix}`.trim(), label: `${title.title} ${suffix}`.trim(), target, context: { ...target, ...(title.imdbId ? { imdbId: title.imdbId } : {}), ...(title.tvdbId ? { tvdbId: title.tvdbId } : {}) }, media, ...(title.kind === "movie" ? { movie: media } : {}) };
 }
 export function sourceSearchIntent(intent: SearchIntent, query: string, useIds: boolean): SearchIntent {
-  return { query, ...(query === intent.query ? { target: intent.target, movie: intent.movie, media: intent.media, ...(useIds ? { context: intent.context } : {}) } : {}) };
+  return { query, ...(query === intent.query ? { ...(intent.runtimeMinutes ? { runtimeMinutes: intent.runtimeMinutes } : {}), target: intent.target, movie: intent.movie, media: intent.media, ...(useIds ? { context: intent.context } : {}) } : {}) };
 }
 export function bytes(value: number | null | undefined): string {
   if (value === null || value === undefined) return "Unknown";

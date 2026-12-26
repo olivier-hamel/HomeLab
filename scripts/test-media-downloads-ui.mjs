@@ -34,13 +34,14 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, lo
 const errors = [], requests = [], downloads = [], progressWrites = [];
 page.on('pageerror', error => errors.push(error.message));
 const account = { enabled: true, user: { username: 'oli', display_name: 'Oli', must_change_password: false }, accounts: [{ username: 'oli', display_name: 'Oli' }] };
-const movie = { id: 1, kind: 'movie', title: 'Fixture Movie', year: '2026', overview: 'A locally generated test movie.', poster: null };
+const movie = { id: 1, kind: 'movie', runtimeMinutes: 120, title: 'Fixture Movie', year: '2026', overview: 'A locally generated test movie.', poster: null };
 const show = { ...movie, id: 2, kind: 'tv', title: 'Fixture Show' };
 let intent;
 const file = () => ({ id: 1, path: intent?.context?.kind === 'tv' ? 'Fixture.Show.S01E02.mp4' : 'Fixture.Movie.mp4', kind: 'video', sample: false, size: video.length });
 const status = (downloaded = false) => {
   const saved = downloads.find(row => row.intent.context.tmdbId === intent?.context?.tmdbId);
-  return { id: downloaded ? 'local-session' : 'torrent-session', title: 'Fixture video', state: 'ready', files: [file()], downloaded, ...(downloaded ? { downloadId: saved.id, playbackState: saved.playbackState } : {}), downloadSpeed: 0, connectedPeers: 0, downloadedBytes: video.length, completedBytes: video.length, preloadBytes: video.length, preloadTarget: video.length };
+  const state = downloaded ? saved.state : 'ready', loaded = downloaded ? saved.downloadedBytes : video.length;
+  return { id: downloaded ? 'local-session' : 'torrent-session', title: 'Fixture video', state, files: [file()], downloaded: downloaded && state === 'ready', ...(downloaded ? { downloadId: saved.id, playbackState: saved.playbackState } : {}), downloadSpeed: 0, connectedPeers: 0, downloadedBytes: loaded, completedBytes: loaded, preloadBytes: loaded, preloadTarget: video.length };
 };
 await page.route('**/memo/api/auth/**', route => route.fulfill({ json: account }));
 await page.route('**/api/library**', route => route.fulfill({ json: { folders: [], files: [], semester: 'A26', maxFileBytes: 25000000, moodleAvailable: false, sync: { status: 'idle', message: '', lastAttempt: null, lastSuccess: null, saved: 0, total: 0 } } }));
@@ -52,7 +53,7 @@ await page.route('**/api/media/**', async route => {
   else if (path === 'welcome') data = { line1: 'Pick a title.', line2: 'Download it for later.' };
   else if (path === 'catalogue') data = { titles: [movie, show], pages: 1 };
   else if (path.startsWith('details/')) data = { ...(path.includes('/movie/') ? movie : show), imdbId: null, tvdbId: null, rating: null, seasons: [{ number: 1, name: 'Season 1', episodes: 2 }] };
-  else if (path.startsWith('season/')) data = { episodes: [{ number: 2, name: 'The second episode', overview: 'Episode fixture', airDate: '2026-10-01' }] };
+  else if (path.startsWith('season/')) data = { episodes: [{ number: 2, runtimeMinutes: 42, name: 'The second episode', overview: 'Episode fixture', airDate: '2026-10-01' }] };
   else if (path === 'search') { intent = body; data = { searchId: 'search', batch: 1, more: false, reports: [], warning: null, results: [{ id: 'source', title: intent.query, quality: ['1080p'], size: video.length, seeders: 200, indexer: 'Fixture' }], advice: { provider: 'heuristic', warning: null, ranking: [{ id: 'source', identity: 'match', method: 'heuristic', verdict: 'good' }] } }; }
   else if (path === 'recommend') data = { provider: 'heuristic', warning: null, ranking: [{ id: 'source', identity: 'match', method: 'heuristic', verdict: 'good' }] };
   else if (path === 'playback') data = status();
@@ -60,6 +61,7 @@ await page.route('**/api/media/**', async route => {
   else if (path === 'select') data = { id: body.id, file: file(), stream: `/api/media/stream/${body.id}` };
   else if (path === 'downloads' && request.method() === 'POST') {
     assert.equal(body.intent.media.id, intent.context.tmdbId);
+    assert.equal(body.intent.runtimeMinutes, intent.context.kind === 'movie' ? 120 : 42);
     const row = { id: String(downloads.length + 1), title: body.intent.label, intent: body.intent, file: file(), state: 'downloading', downloadedBytes: 100, totalBytes: video.length, error: '', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
     downloads.push(row); data = { download: row };
   } else if (path === 'downloads') data = { downloads };
@@ -106,7 +108,23 @@ try {
   await expect(page.getByRole('progressbar')).toHaveCount(2);
   assert(!requests.includes('inspect'), 'Adding another download must not start playback');
   await noOverflow(); await shot('cinema-desktop');
-  for (const row of downloads) { row.state = 'ready'; row.downloadedBytes = row.totalBytes; }
+  const activeMovie = page.getByRole('article', { name: 'Fixture Movie 2026' });
+  await expect(activeMovie.getByText(/2:00 conseillées/)).toBeVisible();
+  const beforeEarly = requests.length;
+  await activeMovie.getByRole('button', { name: 'Commencer plus tôt' }).click();
+  await expect.poll(() => page.locator('video').evaluate(video => !video.paused && video.readyState >= 3)).toBe(true);
+  assert(requests.slice(beforeEarly).includes('downloads/playback'));
+  assert(!requests.slice(beforeEarly).includes('search'));
+  assert.equal(downloads[0].state, 'downloading');
+  downloads[0].downloadedBytes = Math.floor(video.length / 2);
+  await page.evaluate(() => window.dispatchEvent(new Event('homelab:downloads-changed')));
+  await expect(page.locator('video')).toHaveAttribute('src', '/api/media/stream/local-session');
+  await page.getByRole('button', { name: 'Close player', exact: true }).click();
+  await expect.poll(() => progressWrites.some(write => write.downloadId === downloads[0].id)).toBe(true);
+  downloads[0].playbackState = undefined;
+  await page.evaluate(() => window.dispatchEvent(new Event('homelab:downloads-changed')));
+  await expect(activeMovie.getByRole('button', { name: 'Regarder maintenant' })).toBeVisible();
+  await noOverflow();
   await page.getByRole('button', { name: 'Retour au catalogue' }).click();
   const beforeWatch = requests.length;
   await page.getByRole('button', { name: 'Watch Fixture Movie', exact: true }).click();
@@ -114,6 +132,7 @@ try {
   assert(requests.slice(beforeWatch).includes('downloads/playback'), 'Saved playback must use the local download endpoint');
   assert(!requests.slice(beforeWatch).includes('search'), 'saved movie must not search for a torrent');
   assert(!requests.slice(beforeWatch).includes('playback'), 'saved movie must not add a torrent');
+  for (const row of downloads) { row.state = 'ready'; row.downloadedBytes = row.totalBytes; }
   await page.goto(`${origin}/?section=library`);
   await page.locator('.library-download-folder').click();
   await expect(page.getByRole('article')).toHaveCount(2);
@@ -178,8 +197,16 @@ try {
   await page.getByRole('button', { name: 'Téléchargements', exact: true }).click();
   await expect(page.getByRole('button', { name: /Reprendre à/ })).toBeVisible();
   await noOverflow(); await shot('cinema-tv');
+  downloads[0].state = 'downloading'; downloads[0].downloadedBytes = Math.floor(video.length / 2);
+  downloads[0].playbackState = undefined;
+  await page.evaluate(() => window.dispatchEvent(new Event('homelab:downloads-changed')));
+  const tvPlay = page.getByRole('button', { name: 'Regarder maintenant' });
+  await expect(tvPlay).toBeVisible();
+  await tvPlay.focus(); await noOverflow(); await shot('cinema-tv-downloading');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('video')).toHaveAttribute('src', '/api/media/stream/local-session');
   assert.deepEqual(errors, []);
-  console.log('Media downloads UI passed: simultaneous downloads, local playback, movie/episode watch resume after reload, saved subtitle timing and reset, simplified captions menu, start over, library management, deletion, mobile and TV.');
+  console.log('Media downloads UI passed: simultaneous downloads, progressive and completed playback, movie/episode watch resume after reload, saved subtitle timing and reset, simplified captions menu, start over, library management, deletion, mobile and TV.');
 } catch (error) {
   console.error({ body: (await page.locator('body').innerText()).slice(0, 3000), errors, requests, progressWrites });
   await shot('failure');
