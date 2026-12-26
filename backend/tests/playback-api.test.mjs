@@ -9,7 +9,7 @@ const status = { hash, stat: 3, file_stats: [{ id: 1, path: 'Not inferred from f
 function fixture(audio = 'aac', container = 'mov,mp4') {
   const converted = [], streamed = []; let probes = 0;
   const converter = {
-    async probe() { probes++; return parseProbe({ format: { format_name: container, duration: '120' }, streams: [{ index: 0, codec_type: 'video', codec_name: 'h264', profile: 'High', level: 41 }, { index: 1, codec_type: 'audio', codec_name: audio, profile: 'LC' }] }, Buffer.alloc(0)); },
+    async probe() { probes++; return parseProbe({ format: { format_name: container, duration: '120' }, streams: [{ index: 0, codec_type: 'video', codec_name: 'h264', profile: 'High', level: 41, bit_rate: '6000000' }, { index: 1, codec_type: 'audio', codec_name: audio, profile: 'LC' }] }, Buffer.alloc(0)); },
     async stream(...args) { converted.push(args); return new Response(args[4].method === 'HEAD' ? null : 'converted', { headers: { 'Content-Type': 'video/mp4' } }); },
   };
   const api = createMediaApi(async (url, init) => {
@@ -35,9 +35,31 @@ test('select does not read video; inspected compatible MP4 remains the original 
   const inspection = await (await call('inspect', { id: selection.id })).json();
   const prepared = await (await call('prepare', { id: selection.id, supported: inspection.options.map(o => o.id).reverse() })).json();
   assert.equal(prepared.mode, 'direct'); assert.equal(prepared.stream, selection.stream);
+  assert.equal(prepared.lightStream, undefined);
   const response = await call(prepared.stream.replace('/api/media/', ''), undefined, { headers: { Range: 'bytes=0-3' } });
   assert.equal(await response.text(), 'original'); assert.equal(f.converted.length, 0);
   assert.equal(new Headers(f.streamed[0].init.headers).get('range'), 'bytes=0-3');
+});
+test('native compression is lazy, scoped to the viewer and independent of the normal stream', async () => {
+  const f = fixture(); const { call, selection } = await selected(f);
+  const id = selection.id;
+  const inspection = await (await call('inspect', { id })).json();
+  const supported = inspection.options.map(o => o.id);
+  const prepare = async options => (await call('prepare', { id, supported: options, includeLightCompression: true, lightKbps: 1 })).json();
+  const unsupported = await prepare(['direct-copy-copy']);
+  assert.match(unsupported.lightUnavailable, /cannot decode/);
+  assert.equal(unsupported.lightStream, undefined);
+  const prepared = await prepare(supported);
+  assert.equal(prepared.stream, selection.stream);
+  assert.match(prepared.lightStream, /^\/api\/media\/converted\/[0-9a-f-]{36}$/);
+  const path = prepared.lightStream.replace('/api/media/', '');
+  assert.equal((await (await f.client())(path)).status, 410);
+  assert.equal(f.converted.length, 0);
+  assert.equal(await (await call(`${path}?start=32.25`)).text(), 'converted');
+  assert.equal(f.converted[0][3].light.targetKbps, 5100);
+  assert.equal(f.converted[0][5], 32.25);
+  assert.equal(await (await call(prepared.stream.replace('/api/media/', ''))).text(), 'original');
+  assert.equal(f.converted.length, 1);
 });
 test('conversion handles are opaque and owner-scoped; seek time is validated and external links stay original', async () => {
   const f = fixture('dts', 'matroska,webm'); const { call, selection } = await selected(f);

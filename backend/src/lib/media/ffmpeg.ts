@@ -101,7 +101,7 @@ export class FFmpeg {
     const combined = AbortSignal.any([signal, deadline]);
     try {
       input = await openInput(this.torrents, hash, file, combined);
-      job = startJob(process.env.FFPROBE_PATH || "ffprobe", ["-v", "error", ...inputArguments(input.url), "-show_entries", "format=format_name,duration:format_tags=major_brand:stream=index,codec_name,codec_type,codec_tag_string,profile,level,pix_fmt,bits_per_raw_sample,extradata,width,height,avg_frame_rate:stream_disposition=default,attached_pic", "-show_data", "-of", "json"], input, combined, () => probes--);
+      job = startJob(process.env.FFPROBE_PATH || "ffprobe", ["-v", "error", ...inputArguments(input.url), "-show_entries", "format=format_name,duration,bit_rate:format_tags=major_brand:stream=index,codec_name,codec_type,codec_tag_string,profile,level,pix_fmt,bits_per_raw_sample,extradata,width,height,avg_frame_rate,bit_rate,color_transfer:stream_disposition=default,attached_pic", "-show_data", "-of", "json"], input, combined, () => probes--);
       const chunks: Buffer[] = []; let size = 0;
       for await (const chunk of job.child.stdout) {
         size += chunk.length;
@@ -109,7 +109,7 @@ export class FFmpeg {
         chunks.push(chunk);
       }
       await job.ended;
-      return this.cache.set(key, parseProbe(JSON.parse(Buffer.concat(chunks).toString("utf8")), input.header()));
+      return this.cache.set(key, parseProbe(JSON.parse(Buffer.concat(chunks).toString("utf8")), input.header(), file.size));
     } catch (error) {
       if (deadline.aborted && !signal.aborted) throw new MediaError("timeout", "Inspecting the video timed out while waiting for torrent data. Retry or choose another source.", 504);
       if (error instanceof MediaError) throw error;

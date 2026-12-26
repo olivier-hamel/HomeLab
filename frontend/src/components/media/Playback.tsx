@@ -21,9 +21,10 @@ function pause(ms: number, signal: AbortSignal) {
     if (signal.aborted) abort();
   });
 }
-type SimplePlayback = { nativeSession?: string; qualityInfo?: string; simple?: boolean; resumeAt?: number; onFailure?: () => void; onNext?: (position?: number) => void; englishEnabled?: boolean; onEnglishChange?: (enabled: boolean) => void };
+type SimplePlayback = { nativeSession?: string; qualityInfo?: string; simple?: boolean; resumeAt?: number; onFailure?: (position?: number) => void; onNext?: (position?: number) => void; englishEnabled?: boolean; onEnglishChange?: (enabled: boolean) => void };
 
 const VIDEO_CACHE_TARGET_BYTES = 5 * 1024 * 1024;
+const RECONNECTING = "Playback stalled. Reconnecting at your watch position…";
 
 function CacheProgress({ stats }: { stats: TorrentStatus }) {
   const cached = stats.preloadBytes ?? stats.completedBytes ?? 0;
@@ -126,6 +127,7 @@ function Player({ selection, initial, search, close, simple = false, nativeSessi
   const [prepared, setPrepared] = useState<PreparedPlayback | null>(null);
   const preparing = useRef<AbortController | null>(null);
   const starting = useRef(false);
+  const reconnectedAt = useRef<number | null>(null);
   const autoplayStarted = useRef(false);
   const [timelineStart, setTimelineStart] = useState(0);
   const [position, setPosition] = useState(0);
@@ -199,11 +201,11 @@ function Player({ selection, initial, search, close, simple = false, nativeSessi
     historyRecorded.current = true;
     void recordWatchHistory(selection.id, search).catch(() => { historyRecorded.current = false; });
   };
-  const fail = useEffectEvent(() => {
-    if (!simple || failedOnce.current) return;
+  const fail = () => {
+    if (!simple || isResume || failedOnce.current) return;
     failedOnce.current = true;
-    onFailure?.();
-  });
+    onFailure?.(latestPosition.current);
+  };
   useEffect(() => {
     const element = video.current;
     return () => { persist(); preparing.current?.abort(); if (element) { element.pause(); element.removeAttribute("src"); element.load(); } };
@@ -219,11 +221,6 @@ function Player({ selection, initial, search, close, simple = false, nativeSessi
     if (state !== "playing") return;
     const timer = window.setInterval(persist, 10_000);
     return () => window.clearInterval(timer);
-  }, [state]);
-  useEffect(() => {
-    if (state !== "buffering") return;
-    const timer = setTimeout(() => { video.current?.pause(); video.current?.removeAttribute("src"); video.current?.load(); setState("stalled"); setError("No playable data arrived for 90 seconds. Retry, choose another source, or use an external player."); setPlaybackUrl(undefined); fail(); }, 90_000);
-    return () => clearTimeout(timer);
   }, [state]);
   useEffect(() => {
     if (state !== "playing" && state !== "buffering" && state !== "checking format") return;
@@ -264,13 +261,18 @@ function Player({ selection, initial, search, close, simple = false, nativeSessi
           // A codec can still fail at runtime despite vendor capability claims.
           // Retry that case once with H.264, retaining the position and subtitle clock.
           for (let attempt = 0; attempt < 2; attempt++) {
-            const nativeOffset = plan.mode === "direct" ? 0 : target;
+            // A switchable native session owns both URLs and keeps the full
+            // movie clock, including subtitle cues before the resume point.
+            const nativeSeek = plan.mode === "direct" || !!plan.lightStream;
+            const nativeOffset = nativeSeek ? 0 : target;
             const nativeUrl = nativeOffset ? `${plan.stream}?start=${nativeOffset}` : plan.stream;
             setState("playing"); recordHistory();
             const subtitle = nativeSubtitle.status === "ready" ? { ...nativeSubtitle.subtitle, content: offsetSubtitleVtt(nativeSubtitle.subtitle.content, -nativeOffset) } : undefined;
-            const result = await playNativeVideo(new URL(nativeUrl, window.location.href).href, selection.file.path, plan.mode === "direct" ? target : 0, subtitle, {
+            const result = await playNativeVideo(new URL(nativeUrl, window.location.href).href, selection.file.path, nativeSeek ? target : 0, subtitle, {
               playbackId: selection.id, timelineOffset: nativeOffset, searchQuery: subtitleSearch(selection.file.path, search).query,
               sessionId: nativeSession ?? selection.id, allowNext: !!onNext, qualityInfo, subtitleOffsetSeconds: latestSubtitleOffset.current,
+              duration: plan.duration, serverSeek: !!plan.lightStream && plan.mode !== "direct",
+              lightStream: plan.lightStream, lightUnavailable: plan.lightUnavailable,
             });
             if (controller.signal.aborted) return;
             latestPosition.current = result.error && result.position === 0 ? Math.max(target, latestPosition.current) : nativeOffset + (result.ended && result.duration > 0 ? result.duration : result.position);
@@ -307,10 +309,54 @@ function Player({ selection, initial, search, close, simple = false, nativeSessi
         if (hasNativeVideoPlayer()) void nativePlayerStatus(e instanceof Error ? e.message : "This source could not play. Try another source.", true);
         setState(blocked ? "ready" : "failed");
         setError(blocked ? "Ready to watch. Press Play to start." : simple && isResume ? "Resume couldn't start. Retry playback or choose another source." : simple ? "This version couldn't play. Trying another…" : e instanceof Error ? e.message : "Playback could not start. Retry or use an external player.");
-        if (!blocked && simple && !isResume && !failedOnce.current) { failedOnce.current = true; onFailure?.(); }
+        if (!blocked) fail();
       }
-    } finally { starting.current = false; }
+    } finally { if (preparing.current === controller) starting.current = false; }
   };
+  const reconnect = () => {
+    const element = video.current;
+    if (!element || !prepared || !playbackUrl || state === "failed" || state === "stalled") return;
+    const target = pendingDirectSeek.current || latestPosition.current;
+    // play() can stay pending until the first frame. Supersede that promise so
+    // its AbortError cannot advance the source queue or unlock the new attempt.
+    preparing.current?.abort();
+    starting.current = false;
+    if (reconnectedAt.current === null && !initial.downloaded) {
+      reconnectedAt.current = target;
+      setNotice(RECONNECTING);
+      void start(target);
+      return;
+    }
+    initialResume.current = target;
+    reconnectedAt.current = null;
+    element.pause(); element.removeAttribute("src"); element.load();
+    setPlaybackUrl(undefined); setState("stalled"); setNotice("");
+    setError("Playback stopped receiving video. Retry from your watch position or choose another source.");
+    fail();
+  };
+  const watchStall = useEffectEvent(reconnect);
+  useEffect(() => {
+    const element = video.current;
+    if (!element || !playbackUrl || hasNativeVideoPlayer()) return;
+    // Browser 'stalled' concerns network reads, even while buffered video is
+    // playing. Conversely 'canplay' does not guarantee the playhead advanced.
+    let previous = element.currentTime, lastProgress = performance.now();
+    const timer = window.setInterval(() => {
+      const now = performance.now();
+      if (element.paused || element.ended || element.currentTime !== previous) {
+        if (!element.paused && !element.seeking && element.currentTime > previous) {
+          setState(current => current === "buffering" ? "playing" : current);
+          if (reconnectedAt.current !== null && latestPosition.current >= reconnectedAt.current + 10) reconnectedAt.current = null;
+        }
+        previous = element.currentTime;
+        lastProgress = now;
+      } else if (now - lastProgress >= 30_000) {
+        lastProgress = now;
+        watchStall();
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [playbackUrl]);
   const autoplay = useEffectEvent(() => {
     if (autoplayStarted.current) return;
     autoplayStarted.current = true;
@@ -379,8 +425,17 @@ function Player({ selection, initial, search, close, simple = false, nativeSessi
   const videoElement = <video ref={video} controls={tvMode || hasNativeVideoPlayer()} playsInline preload="none" aria-label="Selected video" className="aspect-video w-full rounded bg-black"
       onLoadedMetadata={() => { const element = video.current; if (element && pendingDirectSeek.current) { element.currentTime = Math.min(pendingDirectSeek.current, Math.max(0, element.duration - 1)); pendingDirectSeek.current = 0; } }}
       onDurationChange={() => { const value = video.current?.duration; if (value && Number.isFinite(value)) { setNativeDuration(value); latestDuration.current = prepared?.duration ?? value; } }}
-      onPlaying={() => { playbackStarted.current = true; initialResume.current = 0; setState("playing"); setError(""); recordHistory(); }} onWaiting={() => setState("buffering")} onStalled={() => setState("buffering")} onSeeking={() => setState("buffering")} onCanPlay={() => setState(s => s === "playing" ? s : "ready")} onPause={() => { setState(s => s === "stalled" || s === "failed" ? s : "ready"); persistNow(); }} onEnded={() => { if (latestDuration.current) latestPosition.current = latestDuration.current; persistNow(); setState("ready"); }} onProgress={updateBuffer} onTimeUpdate={updateBuffer}
-      onError={() => { if (!playbackUrl) return; setState("failed"); setError(simple && isResume ? "Resume couldn't start. Retry playback or choose another source." : simple ? "This version couldn't play. Trying another…" : "Playback was interrupted or the browser could not decode the prepared stream. Retry, choose another file, or use an external player."); if (simple && !isResume && !failedOnce.current) { failedOnce.current = true; onFailure?.(); } }} />;
+      onPlaying={() => { playbackStarted.current = true; initialResume.current = 0; setState("playing"); setError(""); setNotice(n => n === RECONNECTING ? "" : n); recordHistory(); }}
+      onWaiting={event => { if (!event.currentTarget.paused) setState("buffering"); }}
+      onSeeking={() => setState("buffering")} onCanPlay={() => setState(s => s === "playing" ? s : "ready")} onPause={() => { setState(s => s === "stalled" || s === "failed" ? s : "ready"); persistNow(); }} onEnded={() => { if (latestDuration.current) latestPosition.current = latestDuration.current; persistNow(); setState("ready"); }} onProgress={updateBuffer} onTimeUpdate={updateBuffer}
+      onError={event => {
+        if (!playbackUrl) return;
+        if (event.currentTarget.error?.code === MediaError.MEDIA_ERR_NETWORK && !initial.downloaded) { reconnect(); return; }
+        initialResume.current = latestPosition.current;
+        setState("failed");
+        setError(simple && isResume ? "Resume couldn't start. Retry playback or choose another source." : simple ? "This version couldn't play. Trying another…" : "Playback was interrupted or the browser could not decode the prepared stream. Retry, choose another file, or use an external player.");
+        fail();
+      }} />;
   const playerControls = <>
     {videoElement}
     {cacheProgress}

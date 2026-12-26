@@ -65,6 +65,16 @@ samples, trailers and extras; season packs must contain a filename identifying
 the selected episode. Browsers that block autoplay show a Play button.
 
 **Try another source** stops the current stream and tries the next recommendation.
+If TorrServer interrupts a video response, HomeLab can reconnect once at the
+first missing byte. It checks the returned range and file length before forwarding
+more data. Download jobs retain their own retry policy. TorrServer's overall
+download speed does not indicate which parts of the video are ready.
+
+After 30 seconds without playback progress the browser or Fire TV retries at
+the current position. The Fire TV first returns to normal playback if light
+compression was enabled. Pausing playback does not trigger recovery. If the
+stream stays stuck, the player offers a retry or uses the existing source queue.
+
 Metadata, format and playback failures also advance automatically. Failed and
 duplicate releases stay hidden for the browser tab, using the same dismissals
 as Advanced mode. Source handles are refreshed after eight minutes. Automatic

@@ -70,6 +70,10 @@ const server = createServer(fixtureTls(output), async (req, res) => {
       : endpoint === 'recommend' ? fallbackAdvice ? { ...advice, provider: 'heuristic', warning: "Gemini's request limit or quota was reached. Using basic matching for this search." } : advice
       : endpoint === 'select' ? { id: 'selected', file, stream: plan.stream }
       : endpoint === 'inspect' ? { duration: 120, options: [plan] }
+      : endpoint === 'prepare' && body.includeLightCompression ? {
+          ...plan, lightStream: '/api/media/converted/light',
+          ...(metrics.adds.at(-1) === 'source' ? { mode: 'remux', stream: '/api/media/converted/normal' } : {}),
+        }
       : endpoint === 'prepare' ? plan
       : endpoint.startsWith('playback') ? { ...torrent, files: simpleFixture ? [{ ...file, id: 3, path: 'English.txt', kind: 'other', size: 99000000 }, { ...file, id: 2, path: 'sample.mp4', sample: true, size: 99000000 }, { ...file, id: 4, path: 'Short.mp4', size: 100 }, file] : [file] }
       : endpoint === 'subtitles/search' ? { title: 'Example movie', results: [{ id: 'mismatch', name: 'Other.srt', release: 'Other', language: 'FR' }, { id: 'english', name: 'Example movie.zip', release: 'Example movie WEB-DL-GROUP', language: 'EN', hearingImpaired: false, season: null, episode: null }] }
@@ -155,7 +159,7 @@ try {
     await resize(1280, 720);
     await checkNativePlayer({ call, evaluate, until, activate, origin, metrics });
     assert.deepEqual(errors, [], 'No browser exceptions during native player requests');
-    console.log(JSON.stringify({ passed: true, checks: 'native subtitle API and archive selection, position-preserving source replacement, exhausted sources, quit to catalogue' }));
+    console.log(JSON.stringify({ passed: true, checks: 'native light compression and server seeking, subtitle API and archive selection, position-preserving source replacement, exhausted sources, quit to catalogue' }));
   } else {
   // Emulate older Silk APIs and playback state. Real decoding is outside this UI test.
   await call('Page.addScriptToEvaluateOnNewDocument', { source: `
@@ -174,11 +178,11 @@ try {
   assert.equal(await evaluate('document.documentElement.dataset.tvMode'), undefined, 'Normal desktop keeps its layout');
   assert.equal(await evaluate('getComputedStyle(document.documentElement).fontSize'), '16px');
   await focus('nav button'); await press('ArrowRight');
-  assert.equal(await active(), 'Tempo', 'TV spatial navigation is inactive on desktop');
+  assert.ok(await evaluate('document.activeElement === document.querySelector("nav button")'), 'TV spatial navigation is inactive on desktop');
   await call('Page.navigate', { url: `${origin}/?tv=1` });
-  await until('!!document.querySelector(".media-account-button")');
+  await until('!!document.querySelector(".tv-catalogue-grid button")');
   await activate('.media-account-button');
-  await until('!!document.querySelector(".media-profile-grid button, .tv-catalogue-grid button")');
+  await until('!!document.querySelector(".media-profile-grid button")');
   assert.equal(await evaluate('getComputedStyle(document.querySelector(".tv-footer")).display'), 'none', 'Profile chooser hides the TV footer');
   await evaluate('document.querySelector(".media-profile-grid button")?.click()');
   await until('document.querySelectorAll(".tv-catalogue-grid .title-card").length === 16');
@@ -202,14 +206,16 @@ try {
   assert.equal(metrics.adds.length, 0, 'Browsing does not add a torrent');
   assert.equal(await evaluate('!!document.querySelector("[data-tv-scroll-controls]")'), false, 'TV pages have no Up/Down controls');
   await activate('[aria-label="Choose episode of Example show 1"]');
-  await until('document.querySelectorAll(".simple-episodes button").length === 24');
+  await until(`document.querySelectorAll('.simple-episodes button[aria-label^="Watch episode "]').length === 24`);
   const episodeBackground = await evaluate('window.scrollY');
   await focus('dialog button');
   await press('PageDown');
   await until('document.querySelector("dialog").scrollTop > 0');
   await press('PageUp');
   await focus('.simple-episodes button');
-  for (let i = 1; i < episodes.length; i++) await press('ArrowDown');
+  // Each episode can also have a focusable download button.
+  const episodeControls = await evaluate('document.querySelectorAll(".simple-episodes button").length');
+  for (let i = 1; i < episodeControls && await active() !== 'Watch episode 24: Episode 24'; i++) await press('ArrowDown');
   assert.equal(await active(), 'Watch episode 24: Episode 24', 'Remote can reach the last episode');
   await until('document.activeElement.getBoundingClientRect().bottom <= document.querySelector("dialog").getBoundingClientRect().bottom');
   assert.equal(await evaluate('window.scrollY'), episodeBackground, 'Episode scrolling leaves the background still');

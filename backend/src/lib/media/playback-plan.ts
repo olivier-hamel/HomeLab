@@ -3,11 +3,13 @@ import { count, integer, list, MediaError, record, string } from "./core.ts";
 type Track = {
   index: number; codec: string; profile: string; level: number; pixelFormat: string;
   depth: number; extra: Buffer; tag: string; width: number; height: number; frameRate: number;
+  bitRate: number; transfer: string;
 };
 export type MediaProbe = { container: string; duration: number | null; video: Track; audio?: Track };
 export type PlaybackOption = {
   id: string; mode: "direct" | "remux" | "transcode"; mime: string;
   container: string; video: "copy" | "h264" | "vp9"; audio: "copy" | "aac" | "opus" | "none";
+  light?: { targetKbps: number; alreadyEncoding: boolean };
 };
 export type PlaybackInspection = { duration: number | null; video: string; audio: string | null; width: number; height: number; frameRate: number; options: PlaybackOption[] };
 
@@ -16,7 +18,7 @@ function extraData(value: unknown): Buffer {
   const hex = string(value, 100_000).split("\n").map(line => line.split(":")[1]?.trim().split(/\s{2,}/)[0]?.replace(/\s/g, "") ?? "").join("");
   return /^[\da-f]*$/i.test(hex) ? Buffer.from(hex, "hex") : Buffer.alloc(0);
 }
-export function parseProbe(value: unknown, header: Buffer): MediaProbe {
+export function parseProbe(value: unknown, header: Buffer, fileSize?: number | null): MediaProbe {
   const data = record(value), format = record(data.format);
   const tracks = list(data.streams).map(record).filter(s => !record(s.disposition).attached_pic);
   const pick = (type: string) => {
@@ -27,6 +29,7 @@ export function parseProbe(value: unknown, header: Buffer): MediaProbe {
     const [numerator, denominator] = string(s.avg_frame_rate).split("/").map(Number);
     return { index: integer(s.index, 0, 1000), codec: string(s.codec_name), profile: string(s.profile), level: Number(s.level) || 0,
       pixelFormat, depth: Number(s.bits_per_raw_sample) || (/p(10|12)/.exec(pixelFormat)?.[1] ? Number(/p(10|12)/.exec(pixelFormat)![1]) : 8),
+      bitRate: count(Number(s.bit_rate)) ?? 0, transfer: string(s.color_transfer),
       extra: extraData(s.extradata), tag: string(s.codec_tag_string), width: Number(s.width) || 1920, height: Number(s.height) || 1080,
       frameRate: numerator > 0 && denominator > 0 ? numerator / denominator : 30 };
   };
@@ -37,7 +40,15 @@ export function parseProbe(value: unknown, header: Buffer): MediaProbe {
     // Both containers share a demuxer; use the EBML DocType, never the filename.
     container = header.includes(Buffer.from([0x42, 0x82, 0x84, 0x77, 0x65, 0x62, 0x6d])) ? "webm" : "matroska";
   } else if (container.includes("mov")) container = string(record(format.tags).major_brand).trim() === "qt" ? "mov" : "mp4";
-  return { container, video, audio: pick("audio"), duration: count(Number(format.duration)) || null };
+  const duration = count(Number(format.duration)) || null;
+  // Matroska often reports only a total rate. Allow for each audio track and
+  // avoid attributing other video tracks to the selected picture.
+  if (!video.bitRate && duration && tracks.filter(t => t.codec_type === "video").length === 1) {
+    const total = count(Number(format.bit_rate)) || (fileSize ?? 0) * 8 / duration;
+    const audio = tracks.filter(t => t.codec_type === "audio").reduce((sum, t) => sum + (count(Number(t.bit_rate)) || 192_000), 0);
+    video.bitRate = Math.max(0, total - audio);
+  }
+  return { container, video, audio: pick("audio"), duration };
 }
 
 function codec(track: Track, container: string): string | null {
@@ -128,6 +139,33 @@ export function choosePlayback(inspection: PlaybackInspection, supported: unknow
   return option;
 }
 
+// The alternate stream is opt-in. Keep the ordinary plan and its decoder
+// fallback unchanged, and prefer copying audio in the alternate MP4 as well.
+export function lightCompression(probe: MediaProbe, inspection: PlaybackInspection, supported: string[]): PlaybackOption | string {
+  const { video, duration } = probe;
+  const available = inspection.options.filter(o => supported.includes(o.id));
+  const option = available.find(o => o.video === "h264" && o.container === "mp4");
+  if (!option) return "This Fire TV cannot decode the compressed stream at the original resolution and frame rate.";
+  if (video.depth > 8 || ["smpte2084", "arib-std-b67"].includes(video.transfer)) return "Keeping the original picture to preserve HDR or high bit depth.";
+  if (!duration || !video.bitRate) return "The source duration or bitrate is unknown.";
+  // Avoid starving already efficient encodes when converting them to H.264.
+  const efficient = ["hevc", "av1", "vp9"].includes(video.codec);
+  const minimum = video.width * video.height * video.frameRate * (efficient ? 0.045 : 0.02);
+  const targetKbps = Math.min(50_000, Math.floor(video.bitRate * 0.85 / 1000));
+  if (targetKbps < 1 || targetKbps * 1000 < minimum) return "This video is already compressed heavily. Keeping the original picture.";
+  return { ...option, light: { targetKbps, alreadyEncoding: available[0].video !== "copy" } };
+}
+
+function h264RateControl(option: PlaybackOption): string[] {
+  if (!option.light) return ["-crf", "23"];
+  const { targetKbps, alreadyEncoding } = option.light;
+  // A compatibility transcode may already be smaller than the source-based
+  // target. Keep quality-based encoding in that case, one CRF step lighter.
+  const peak = alreadyEncoding ? targetKbps : Math.ceil(targetKbps / 0.85);
+  const rate = alreadyEncoding ? ["-crf", "24"] : ["-b:v", `${targetKbps}k`];
+  return [...rate, "-maxrate", `${peak}k`, "-bufsize", `${2 * peak}k`];
+}
+
 // Arguments are server-generated and passed directly to spawn, never to a shell.
 export const inputArguments = (url: string) => ["-protocol_whitelist", "http,tcp", "-format_whitelist", "mov,matroska,webm,avi,mpegts,mpeg,mpegvideo,ogg,asf,flv", "-rw_timeout", "90000000", "-probesize", "5000000", "-analyzeduration", "5000000", "-i", url];
 export function conversionArguments(url: string, probe: MediaProbe, option: PlaybackOption, start = 0): string[] {
@@ -137,8 +175,8 @@ export function conversionArguments(url: string, probe: MediaProbe, option: Play
     // at the next keyframe; encoded video uses FFmpeg's accurate input seeking.
     ...(start && option.video === "copy" ? ["-ss", "0"] : []), "-map", `0:${probe.video.index}`, ...(probe.audio ? ["-map", `0:${probe.audio.index}`] : ["-an"]),
     "-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn", "-c:v", option.video === "copy" ? "copy" : option.video === "h264" ? "libx264" : "libvpx-vp9",
-    ...(option.video === "h264" ? ["-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-profile:v", "high", "-level:v", (h264Level(probe.video) / 10).toFixed(1), "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-force_key_frames", "expr:gte(t,n_forced*2)"] : option.video === "vp9" ? ["-deadline", "realtime", "-cpu-used", "6", "-crf", "32", "-b:v", "0", "-pix_fmt", "yuv420p", "-force_key_frames", "expr:gte(t,n_forced*2)"] : []),
-    ...(option.video !== "copy" ? ["-threads", "2"] : []),
+    ...(option.video === "h264" ? ["-preset", "veryfast", ...h264RateControl(option), "-pix_fmt", "yuv420p", "-profile:v", "high", "-level:v", (h264Level(probe.video) / 10).toFixed(1), "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-force_key_frames", "expr:gte(t,n_forced*2)"] : option.video === "vp9" ? ["-deadline", "realtime", "-cpu-used", "6", "-crf", "32", "-b:v", "0", "-pix_fmt", "yuv420p", "-force_key_frames", "expr:gte(t,n_forced*2)"] : []),
+    ...(option.video !== "copy" ? ["-threads", option.light ? "3" : "2"] : []),
     ...(option.audio === "none" ? [] : ["-c:a", option.audio === "copy" ? "copy" : option.audio === "aac" ? "aac" : "libopus", ...(!["copy", "none"].includes(option.audio) ? ["-b:a", "192k", "-ac", "2"] : [])]),
     // MPEG-TS AAC carries ADTS headers; fragmented MP4 requires AudioSpecificConfig.
     // This bitstream filter changes framing only, without decoding/re-encoding AAC.

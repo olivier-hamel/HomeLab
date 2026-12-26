@@ -3,6 +3,10 @@
     <string name="app_name">HomeLab TV</string>
     <string name="player_options">Options</string>
     <string name="player_hide_controls">Hide controls</string>
+    <string name="player_compression_off">Light compression: Off</string>
+    <string name="player_compression_on">Light compression: On</string>
+    <string name="player_compression_unavailable">Light compression: Unavailable</string>
+    <string name="player_compression_failed">Light compression failed. Returning to normal playback.</string>
     <string name="player_subtitle_timing">Subtitle timing</string>
     <string name="player_subtitle_earlier_fine">Earlier 0.5 s</string>
     <string name="player_subtitle_later_fine">Later 0.5 s</string>

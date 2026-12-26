@@ -77,6 +77,17 @@ use the page's authenticated media API client.
   or file selection is needed. While Loading is shown, press again to cancel.
   Changing sources keeps subtitles enabled and finds a match for the new video.
   Subtitle loading leaves playback running.
+- **Light compression** is off at the start of each video. Select it to switch
+  on or off at the current position. Expect a short buffering pause. Version
+  `1.4.0-light-compression` (code 7) and the updated server are both required.
+  For direct video, HomeLab targets about 15% fewer video bits at the original
+  resolution and frame rate. It copies the default audio track when compatible.
+  If HomeLab already needs to encode video, it lowers the quality setting by
+  one CRF step and caps the bitrate. Savings vary with the source.
+  Select **Unavailable** for the reason when a source is already heavily
+  compressed, uses HDR or higher bit depth, lacks bitrate or duration information,
+  or cannot be decoded at full size. If compression fails, normal playback resumes.
+  Only the stream sent to this TV changes. Downloads and original files stay intact.
 - **Audio track** selects among supported tracks present in the stream.
   A converted stream may contain only the audio track selected by the server.
 - **Picture size** defaults to Fit; Zoom is an explicit choice that crops edges.

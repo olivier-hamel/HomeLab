@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { choosePlayback, conversionArguments, inspectPlayback, parseProbe } from '../src/lib/media/playback-plan.ts';
+import { choosePlayback, conversionArguments, inspectPlayback, lightCompression, parseProbe } from '../src/lib/media/playback-plan.ts';
 
 const track = (codec_name, codec_type, index, more = {}) => ({ index, codec_name, codec_type, profile: codec_name === 'h264' ? 'High' : codec_name === 'aac' ? 'LC' : 'Main', level: 41, pix_fmt: 'yuv420p', ...more });
 const probe = (container = 'mov,mp4,m4a,3gp,3g2,mj2', video = 'h264', audio = 'aac', more = {}) => parseProbe({ format: { format_name: container, duration: '120.5', tags: { major_brand: 'isom' } }, streams: [track(video, 'video', 2, more), ...(audio ? [track(audio, 'audio', 5)] : [])] }, Buffer.alloc(0));
@@ -64,4 +64,41 @@ test('server chooses cheapest supported plan regardless of client order and reje
   const args = conversionArguments('http://127.0.0.1/scoped-token', p, plan(p), 30);
   assert.ok(args.indexOf('-ss') < args.indexOf('-i'), 'seek input instead of decoding from the beginning');
   assert.ok(args.includes('http,tcp') && args.includes('pipe:1'));
+});
+
+test('light compression respects native decoder support and uses the source rate without changing dimensions or fps', () => {
+  const p = probe(undefined, 'h264', 'aac', { bit_rate: '6000000', width: 1920, height: 1080, avg_frame_rate: '24000/1001' });
+  const inspection = inspectPlayback(p), supported = browser(inspection);
+  const light = lightCompression(p, inspection, supported);
+  assert.equal(light.video, 'h264'); assert.equal(light.audio, 'copy');
+  const args = conversionArguments('http://localhost/input', p, light, 35.5);
+  const value = flag => args[args.indexOf(flag) + 1];
+  assert.equal(value('-b:v'), '5100k'); assert.equal(value('-maxrate'), '6000k');
+  assert.equal(value('-c:a'), 'copy'); assert.equal(value('-ss'), '35.5');
+  assert.equal(value('-vf'), 'scale=trunc(iw/2)*2:trunc(ih/2)*2'); assert.ok(!args.includes('-r'));
+  assert.equal(choosePlayback(inspection, supported).mode, 'direct');
+  assert.match(lightCompression(p, inspection, ['direct-copy-copy']), /cannot decode/);
+  const fallback = lightCompression(p, inspection, ['mp4-h264-aac']);
+  const capped = conversionArguments('http://localhost/input', p, fallback);
+  assert.equal(capped[capped.indexOf('-crf') + 1], '24');
+  assert.equal(capped[capped.indexOf('-maxrate') + 1], '5100k');
+  assert.ok(!capped.includes('-b:v'));
+});
+
+test('light compression estimates Matroska bitrate and protects HDR, low-rate and unknown inputs', () => {
+  const p = parseProbe({ format: { duration: '100', format_name: 'matroska' }, streams: [
+    track('h264', 'video', 0), track('aac', 'audio', 1, { bit_rate: '128000' }), track('aac', 'audio', 2),
+  ] }, Buffer.alloc(0), 79_000_000);
+  assert.equal(p.video.bitRate, 6_000_000);
+  const inspect = source => {
+    const inspection = inspectPlayback(source);
+    return lightCompression(source, inspection, inspection.options.map(o => o.id));
+  };
+  assert.equal(inspect(p).light.targetKbps, 5100);
+  assert.equal(inspect(probe('avi', 'h264', null, { bit_rate: '4000000' })).audio, 'none');
+  assert.match(inspect(probe()), /unknown/);
+  assert.match(inspect(probe(undefined, 'h264', 'aac', { bit_rate: '700000' })), /already compressed/);
+  for (const more of [{ color_transfer: 'smpte2084' }, { color_transfer: 'arib-std-b67' }, { pix_fmt: 'yuv420p10le' }]) {
+    assert.match(inspect(probe(undefined, 'hevc', 'aac', { ...more, bit_rate: '18000000' })), /HDR/);
+  }
 });

@@ -1,7 +1,7 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import { App as NativeApp } from "@capacitor/app";
 import { Preferences } from "@capacitor/preferences";
-import type { PlaybackInspection } from "./lib/media";
+import type { NativePlaybackSupport, PlaybackInspection } from "./lib/media";
 
 const serverKey = "homelab-server-url";
 const shellKey = "homelab-shell-url";
@@ -26,19 +26,23 @@ export function hasNativeVideoPlayer(): boolean {
 
 type NativePlaybackResult = { position: number; duration: number; ended: boolean; subtitleOffsetSeconds?: number; action?: "next" | "close" | "ended" | "error"; error?: string; errorCode?: number };
 export type NativePlayerRequest = { action: string; playbackId?: string; requestId?: number; query?: string; language?: string; choice?: string; subtitleOffsetSeconds?: number; playbackPositionSeconds?: number; durationSeconds?: number };
-export type NativeSessionOptions = { playbackId: string; timelineOffset: number; searchQuery: string; sessionId: string; allowNext: boolean; qualityInfo?: string; subtitleOffsetSeconds?: number };
+export type NativeSessionOptions = {
+  playbackId: string; timelineOffset: number; searchQuery: string; sessionId: string; allowNext: boolean;
+  qualityInfo?: string; subtitleOffsetSeconds?: number; duration?: number | null; serverSeek?: boolean;
+  lightStream?: string; lightUnavailable?: string;
+};
 export type NativeSubtitle = { name: string; language: string; content: string };
 const NativeVideoPlayer = registerPlugin<{
   play(options: { url: string; title: string; position: number; subtitle?: NativeSubtitle } & Partial<NativeSessionOptions>): Promise<NativePlaybackResult>;
-  supportedOptions(inspection: PlaybackInspection): Promise<{ supported: string[] }>;
+  supportedOptions(inspection: PlaybackInspection): Promise<NativePlaybackSupport>;
   addListener(event: "playerRequest", listener: (event: NativePlayerRequest) => void): Promise<PluginListenerHandle>;
   respond(response: Record<string, unknown>): Promise<void>;
   status(options: { message: string; error: boolean }): Promise<void>;
 }>("NativeVideoPlayer");
 
-export async function nativePlaybackSupport(inspection: PlaybackInspection): Promise<string[] | null> {
+export async function nativePlaybackSupport(inspection: PlaybackInspection): Promise<NativePlaybackSupport | null> {
   try {
-    return (await NativeVideoPlayer.supportedOptions(inspection)).supported;
+    return await NativeVideoPlayer.supportedOptions(inspection);
   } catch (error) {
     // Hosted frontend updates also reach older APKs that still use VideoView.
     if (error && typeof error === "object" && "code" in error && error.code === "UNIMPLEMENTED") return null;

@@ -29,7 +29,8 @@ export function matchingDownload(downloads: MediaDownload[], intent: SearchInten
 export type Selection = { id: string; stream: string; file: TorrentFile };
 export type PlaybackOption = { id: string; mode: "direct" | "remux" | "transcode"; mime: string; container: string; video: "copy" | "h264" | "vp9"; audio: "copy" | "aac" | "opus" | "none" };
 export type PlaybackInspection = { duration: number | null; video: string; audio: string | null; width?: number; height?: number; frameRate?: number; options: PlaybackOption[] };
-export type PreparedPlayback = PlaybackOption & { stream: string; duration: number | null };
+export type NativePlaybackSupport = { supported: string[]; lightCompression?: boolean };
+export type PreparedPlayback = PlaybackOption & { stream: string; duration: number | null; lightStream?: string; lightUnavailable?: string };
 
 export type MediaProfileId = string;
 export type MediaProfile = { id: string; name: string; color: string };
@@ -78,13 +79,16 @@ export function supportedPlayback(options: PlaybackOption[], canPlayType: (mime:
     return target === "browser" || (option.container === "mp4" && option.video === "h264" && ["aac", "none"].includes(option.audio));
   }).map(option => option.id);
 }
-export async function preparePlayback(id: string, signal: AbortSignal, canPlayType: (mime: string) => string, target: PlaybackTarget = "browser", nativeSupport?: (inspection: PlaybackInspection) => Promise<string[] | null>): Promise<PreparedPlayback> {
+export async function preparePlayback(id: string, signal: AbortSignal, canPlayType: (mime: string) => string, target: PlaybackTarget = "browser", nativeSupport?: (inspection: PlaybackInspection) => Promise<NativePlaybackSupport | null>): Promise<PreparedPlayback> {
   const inspection = await mediaApi<PlaybackInspection>("inspect", signal, { id });
   const nativeOptions = nativeSupport ? await nativeSupport(inspection) : null;
   if (signal.aborted) throw new DOMException("Cancelled", "AbortError");
   // Old APKs have no capability method. Keep their conservative stream until upgraded.
-  const supported = nativeOptions ?? supportedPlayback(inspection.options, canPlayType, target);
-  return mediaApi<PreparedPlayback>("prepare", signal, { id, supported: inspection.options.filter(option => supported.includes(option.id)).map(option => option.id) });
+  const supported = nativeOptions?.supported ?? supportedPlayback(inspection.options, canPlayType, target);
+  return mediaApi<PreparedPlayback>("prepare", signal, {
+    id, supported: inspection.options.filter(option => supported.includes(option.id)).map(option => option.id),
+    ...(target === "android-tv" && nativeOptions?.lightCompression ? { includeLightCompression: true } : {}),
+  });
 }
 
 export async function mediaApi<T>(path: string, signal: AbortSignal, body?: unknown): Promise<T> {

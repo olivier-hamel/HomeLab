@@ -9,7 +9,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { FFmpeg } from '../src/lib/media/ffmpeg.ts';
 import { TorrServer } from '../src/lib/media/torrserver.ts';
-import { choosePlayback, inspectPlayback } from '../src/lib/media/playback-plan.ts';
+import { choosePlayback, inspectPlayback, lightCompression } from '../src/lib/media/playback-plan.ts';
 
 const execute = promisify(execFile);
 const enabled = process.env.MEDIA_FFMPEG_TESTS === '1';
@@ -57,6 +57,17 @@ test('real FFmpeg: probe, copy-preserving remux, selective codecs, seek, failure
     assert.match(inspectPlayback(directProbe).options[0].mime, /avc1\.[\da-f]{6}/);
     const reads = requests.length;
     await converter.probe(hash, file(1), signal); assert.equal(requests.length, reads, 'successful probes are cached');
+    const inspection = inspectPlayback(directProbe);
+    const light = lightCompression(directProbe, inspection, inspection.options.map(o => o.id));
+    const compressed = await converter.stream(hash, file(1), directProbe, light, new Request('http://dashboard/converted'), 0);
+    const lightPath = join(directory, 'light.mp4');
+    const lightBytes = Buffer.from(await compressed.arrayBuffer());
+    await writeFile(lightPath, lightBytes);
+    const [picture] = JSON.parse((await command(prober, ['-v', 'error', '-show_streams', '-of', 'json', lightPath])).stdout).streams;
+    assert.deepEqual([picture.codec_name, picture.width, picture.height, picture.r_frame_rate], ['h264', 320, 180, '24/1']);
+    assert.deepEqual(await packetHashes(lightPath, 'a:0'), await packetHashes(base, 'a:0'));
+    assert.ok(lightBytes.length < files.get(1).length, `expected fewer bytes, got ${lightBytes.length} vs ${files.get(1).length}`);
+    await command(binary, ['-v', 'error', '-xerror', '-i', lightPath, '-f', 'null', '-']);
     for (const [id, name, codecs, expected] of [
       [2, 'remux.mkv', ['-c', 'copy'], ['copy', 'copy']],
       [3, 'audio.mkv', ['-c:v', 'copy', '-c:a', 'dca', '-strict', '-2', '-ac', '2'], ['copy', 'aac']],

@@ -80,6 +80,7 @@ public class NativeVideoPlayerPlugin extends Plugin {
         }
         JSObject response = new JSObject();
         response.put("supported", supported);
+        response.put("lightCompression", true);
         call.resolve(response);
     }
 
@@ -131,6 +132,16 @@ public class NativeVideoPlayerPlugin extends Plugin {
         intent.putExtra("sessionId", call.getString("sessionId", ""));
         intent.putExtra("allowNext", call.getBoolean("allowNext", false));
         intent.putExtra("qualityInfo", call.getString("qualityInfo", ""));
+        // Only accept a backend conversion handle. The cookie for the original
+        // stream must never be sent to a different origin when switching.
+        String lightStream = call.getString("lightStream", "");
+        double duration = call.getDouble("duration", 0.0);
+        if (lightStream.matches("/api/media/converted/[0-9a-f-]{36}") && duration > 0) {
+            intent.putExtra("lightUrl", uri.buildUpon().path(lightStream).clearQuery().fragment(null).build().toString());
+            intent.putExtra("durationMs", (long) (duration * 1000));
+            intent.putExtra("serverSeek", call.getBoolean("serverSeek", false));
+        }
+        intent.putExtra("lightUnavailable", call.getString("lightUnavailable", ""));
         String cookie = CookieManager.getInstance().getCookie(url);
         if (cookie != null) intent.putExtra("cookie", cookie);
         JSObject subtitle = call.getObject("subtitle");
