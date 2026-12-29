@@ -61,12 +61,14 @@ La passerelle Mémo utilise `HOMELAB_LIBRARY_URL=http://backend:3001` dans Compo
 et `http://127.0.0.1:3001` avec `./start-local.sh`. Elle transmet uniquement la
 session du compte courant, sans stocker le cookie dans les références.
 
-## Moodle A26
+## Moodle : session courante
 
 Le dossier **Moodle** existe dès l’ouverture. La synchronisation crée un dossier
-par cours, puis un sous-dossier par section Moodle. Elle sélectionne uniquement
-les inscriptions A26 (`20263`, `A2026`, `A26` ou `Automne 2026`), et conserve
-uniquement les PDF/PPT/PPTX. Elle ne devine pas les cours à partir de leur code.
+par cours, puis un sous-dossier par section Moodle. Elle sélectionne la session
+courante à Toronto (H : janvier–avril, E : mai–juillet,
+A : août–décembre), à partir des codes Moodle (`20271`, `H2027`, `H27` ou
+`Hiver 2027`, par exemple), et conserve uniquement les PDF/PPT/PPTX. Elle ne
+devine pas la session à partir du seul code de cours.
 Les dossiers et documents synchronisés sont gérés automatiquement; les dossiers
 personnels restent organisables dans **Mes documents**.
 
@@ -75,8 +77,14 @@ La configuration reprend la connexion privée décrite dans [Moodle](moodle.md) 
 ```dotenv
 MOODLE_MCP_URL=http://127.0.0.1:18000/mcp
 MOODLE_ALLOWED_USERS=oli
-LIBRARY_MOODLE_SEMESTER=A26
+LIBRARY_MOODLE_SEMESTER=
 ```
+
+Laisse `LIBRARY_MOODLE_SEMESTER` vide pour suivre automatiquement la session
+courante, ou fixe `H27`, `E27` ou `A26` pour forcer une session. Si ton ancien
+`backend/.env` contient `LIBRARY_MOODLE_SEMESTER=A26`, mets la valeur à vide
+pour activer le passage automatique. Ce changement de configuration nécessite
+un redémarrage du backend.
 
 Utilise les vrais noms de comptes autorisés sur ton installation. Pour le compte
 local de développement créé par `./start-local.sh`, utilise `dev`. Chaque compte
@@ -96,7 +104,10 @@ sont revérifiées quotidiennement. Des identifiants stables empêchent les doub
 Les transferts utilisent des blocs de 512 Kio et vérifient le SHA-256 du fichier
 complet. Un transfert échoué conserve l’ancien original et est repris lors d’une
 prochaine vérification. Une ressource retirée de Moodle reste dans la bibliothèque
-avec l’indication « Conservé · retiré de Moodle ». Un verrou persistant empêche
+avec l’indication « Conservé · retiré de Moodle ». Seules les ressources absentes
+d’un cours dont l’inventaire a été vérifié sont marquées comme retirées. Les
+fichiers, dossiers et propositions Tempo des sessions précédentes restent
+intacts lors du changement de session. Un verrou persistant empêche
 deux synchronisations simultanées et expire après une interruption du serveur.
 
 L’import initial peut durer plusieurs minutes selon le nombre et la taille des

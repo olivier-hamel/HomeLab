@@ -8,6 +8,7 @@ const LEASE = 10 * 60 * 1000;
 type RemoteCourse = { course: MoodleCourse; files: MoodleFile[] };
 export function mergeManifest(library: Library, courses: RemoteCourse[], now: string) {
   const seen = new Set<string>();
+  const scannedCourseIds = new Set(courses.map(({ course }) => course.id));
   const ensureFolder = (id: string, name: string, parentId: string) => {
     const folder = library.folders.find(row => row.id === id);
     if (folder) Object.assign(folder, { name, parentId });
@@ -35,8 +36,9 @@ export function mergeManifest(library: Library, courses: RemoteCourse[], now: st
       if (remote.filesize > MAX_FILE_BYTES) file.error = "Ce fichier dépasse la limite de 25 Mo.";
     }
   }
-  // Moodle deletions never destroy a saved original. Keep its existing folders.
-  for (const file of library.files) if (file.source && !seen.has(file.id)) file.source.available = false;
+  // Only a complete inventory of this course can show that a resource was removed.
+  // Courses from previous semesters (and courses not returned by Moodle) remain untouched.
+  for (const file of library.files) if (file.source && scannedCourseIds.has(file.source.courseId) && !seen.has(file.id)) file.source.available = false;
   return courses.flatMap(({ course, files }) => files.filter(file => fileKind(file.filename)).map(file => ({ course, file, id: stableId(`file:${course.id}:${file.id}`) })));
 }
 export class MoodleSync {
@@ -72,7 +74,7 @@ export class MoodleSync {
     try {
       let canDownload = false;
       const courses = await this.connect(AbortSignal.timeout(60_000), async session => {
-        const selected = semesterCourses(await session.courses(), process.env.LIBRARY_MOODLE_SEMESTER || "A26");
+        const selected = semesterCourses(await session.courses());
         canDownload = !!session.download;
         const rows: RemoteCourse[] = [];
         for (const course of selected) rows.push({ course, files: await session.files(course.id) });
