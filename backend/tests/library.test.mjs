@@ -5,10 +5,10 @@ import { LibraryStore } from '../src/lib/library/store.ts';
 import { MoodleSync } from '../src/lib/library/sync.ts';
 import { createLibraryApi } from '../src/lib/library/api.ts';
 import { downloadOriginal } from '../src/lib/moodle/client.ts';
-import { emptyLibrary, fileKind, publicLibrary, semesterCourses, validateFile } from '../src/lib/library/model.ts';
+import { emptyLibrary, fileKind, librarySemester, publicLibrary, semesterCourses, validateFile } from '../src/lib/library/model.ts';
 
 const pdf = new Uint8Array(Buffer.from('%PDF-1.7\nTest original'));
-Object.assign(process.env, { MOODLE_ALLOWED_USERS: 'oli', MOODLE_MCP_URL: 'http://127.0.0.1:18000/mcp' });
+Object.assign(process.env, { MOODLE_ALLOWED_USERS: 'oli', MOODLE_MCP_URL: 'http://127.0.0.1:18000/mcp', LIBRARY_MOODLE_SEMESTER: 'A26' });
 function fixture() {
   const libraries = new Map(), bytes = new Map();
   const rows = {
@@ -26,13 +26,42 @@ function request(path='',method='GET',body,extra={}) {
 const user = username => async () => ({ user:{username,display_name:username,must_change_password:false},accounts:[{username,display_name:username}] });
 
 test('only A26 courses are selected, including Moodle term codes; originals are validated',()=>{
-  const selected=semesterCourses([{id:1,shortname:'INF2705 (20263)',fullname:'Infographie'},{id:2,shortname:'INF2705 (20262)',fullname:'Été 2026'},{id:3,shortname:'old',fullname:'Automne 2025'},{id:4,shortname:'PHS1101',fullname:'PHS1101 (A2026)'},{id:5,shortname:'SSH3501 A26',fullname:'Éthique'}]);
+  const selected=semesterCourses([{id:1,shortname:'INF2705 (20263)',fullname:'Infographie'},{id:2,shortname:'INF2705 (20262)',fullname:'Été 2026'},{id:3,shortname:'old',fullname:'Automne 2025'},{id:4,shortname:'PHS1101',fullname:'PHS1101 (A2026)'},{id:5,shortname:'SSH3501 A26',fullname:'Éthique'}], 'A26');
   assert.deepEqual(selected.map(x=>x.id),[1,4,5]);
   assert.equal(fileKind('cours.PPT'),'powerpoint');assert.equal(fileKind('cours.docx'),null);
   assert.equal(validateFile('cours.PDF',pdf).kind,'pdf');
   assert.throws(()=>validateFile('cours.pdf',new Uint8Array([1,2,3])));
   assert.throws(()=>validateFile('../cours.pdf',pdf));
   assert.throws(()=>validateFile('cours.pptx',pdf));
+});
+
+test('the Library supports all Moodle terms and respects Toronto rollover and an explicit override', t => {
+  const previous = process.env.LIBRARY_MOODLE_SEMESTER;
+  t.after(() => { process.env.LIBRARY_MOODLE_SEMESTER = previous; });
+  delete process.env.LIBRARY_MOODLE_SEMESTER;
+  assert.equal(librarySemester(new Date('2027-01-01T04:59:59Z')), 'A26');
+  assert.equal(librarySemester(new Date('2027-01-01T05:00:00Z')), 'H27');
+  assert.equal(librarySemester(new Date('2027-05-01T03:59:59Z')), 'H27');
+  assert.equal(librarySemester(new Date('2027-05-01T04:00:00Z')), 'E27');
+  assert.equal(librarySemester(new Date('2027-08-01T04:00:00Z')), 'A27');
+  const courses = [
+    {id:1, shortname:'INF2705 (20271)', fullname:'Cours'},
+    {id:2, shortname:'INF2706', fullname:'Cours (H2027)'},
+    {id:3, shortname:'INF2707 H27', fullname:'Cours'},
+    {id:4, shortname:'INF2708', fullname:'Hiver 2027'},
+    {id:5, shortname:'INF2705 (20272)', fullname:'Été 2027'},
+    {id:6, shortname:'INF2705 (20263)', fullname:'Automne 2026'},
+    {id:7, shortname:'INF2705', fullname:'Hiver 2026'},
+    {id:8, shortname:'INF2705', fullname:'No term'},
+    {id:9, shortname:'INF2709', fullname:'Ete 2027'},
+  ];
+  assert.deepEqual(semesterCourses(courses, 'H27').map(x => x.id), [1,2,3,4]);
+  assert.deepEqual(semesterCourses(courses, 'E27').map(x => x.id), [5,9]);
+  assert.deepEqual(semesterCourses(courses, 'A26').map(x => x.id), [6]);
+  assert.throws(() => semesterCourses(courses, 'X27'), /session/);
+  process.env.LIBRARY_MOODLE_SEMESTER = ' H27 ';
+  assert.equal(librarySemester(new Date('2026-12-31T12:00:00Z')), 'H27');
+  assert.equal(publicLibrary(emptyLibrary('oli'), true).semester, 'H27');
 });
 
 test('nested folders are private, concurrent moves cannot form cycles, and only empty personal folders can be deleted',async()=>{
@@ -104,6 +133,63 @@ test('Moodle synchronization is idempotent, detects same-size revisions, preserv
   exists=false;await sync.start('oli',true);await sync.wait('oli');library=await store.snapshot('oli');assert.equal(library.files[0].source.available,false);assert(library.files[0].blobId);
   assert.equal(await sync.start('oli'),false);
   const [a,b]=await Promise.all([sync.start('oli',true),new MoodleSync(store,connect).start('oli',true)]);assert.equal([a,b].filter(Boolean).length,1);await sync.wait('oli');
+});
+
+test('automatic rollover imports winter Moodle files without touching autumn originals or Tempo decisions', async t => {
+  const previous = process.env.LIBRARY_MOODLE_SEMESTER;
+  t.after(() => { process.env.LIBRARY_MOODLE_SEMESTER = previous; });
+  delete process.env.LIBRARY_MOODLE_SEMESTER;
+  t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-31T23:59:00-05:00')});
+  const {store,bytes} = fixture();
+  const autumn = {id:42, shortname:'INF2705 (20263)', fullname:'Infographie (A2026)'};
+  const winter = {id:43, shortname:'INF2706 (20271)', fullname:'Cours (H2027)'};
+  const remote = {id:'7:0',filename:'cours.pdf',mimetype:'application/pdf',filesize:pdf.length,section:'Introduction',module:'Cours 1',modified:10};
+  const scanned = [], downloaded = [];
+  let winterFiles = [remote], visibleCourses = [autumn,winter];
+  const connect = async (_signal,work) => work({
+    courses:async()=>visibleCourses,
+    files:async id=>{scanned.push(id);return id === autumn.id ? [remote] : winterFiles;},
+    download:async(id)=>{downloaded.push(id);return{filename:remote.filename,bytes:pdf};}
+  });
+  const sync = new MoodleSync(store,connect);
+  await sync.start('oli',true); await sync.wait('oli');
+  await store.mutate('oli',library=>{library.files[0].tempoDecisions={previous:'added'};});
+  let library = await store.snapshot('oli');
+  const oldFile = structuredClone(library.files[0]);
+  const oldFolders = structuredClone(library.folders);
+  assert.equal(publicLibrary(library,true).semester,'A26');
+  assert.deepEqual(scanned,[42]); assert.deepEqual(downloaded,[42]);
+  t.mock.timers.setTime(Date.parse('2027-01-01T00:01:00-05:00'));
+  const api = createLibraryApi(user('oli'),store,sync);
+  assert.equal((await api(request('/sync','POST',{}))).status,202); await sync.wait('oli');
+  library = await store.snapshot('oli');
+  assert.equal(library.sync.status,'idle');
+  const response = await api(request());
+  assert.equal(response.status,200);
+  const listed = await response.json();
+  assert.equal(listed.semester,'H27');
+  assert.equal(listed.files.length,2);
+  assert.equal(listed.files.find(x=>x.id===oldFile.id).source.available,true);
+  assert.deepEqual(new Uint8Array(await (await api(request('/files/'+oldFile.id+'/original'))).arrayBuffer()),pdf);
+  assert.deepEqual(scanned,[42,43]); assert.deepEqual(downloaded,[42,43]);
+  assert.equal(library.files.length,2); assert.equal(bytes.size,2);
+  assert.deepEqual(library.files.find(x=>x.source.courseId===42),oldFile);
+  assert.deepEqual(library.folders.filter(x=>oldFolders.some(f=>f.id===x.id)),oldFolders);
+  const winterFile = library.files.find(x=>x.source.courseId===43);
+  assert.equal(winterFile.tempoScan.state,'queued');
+  assert.deepEqual(await store.blobs.get(oldFile.blobId),pdf);
+  assert.deepEqual(await store.blobs.get(winterFile.blobId),pdf);
+  // An empty course-list response cannot establish that saved resources were removed.
+  visibleCourses = [];
+  await sync.start('oli',true); await sync.wait('oli');
+  assert.deepEqual((await store.snapshot('oli')).files,library.files);
+  // Only a verified winter course inventory can mark its missing files removed.
+  visibleCourses = [winter]; winterFiles = [];
+  await sync.start('oli',true); await sync.wait('oli');
+  library = await store.snapshot('oli');
+  assert.deepEqual(library.files.find(x=>x.source.courseId===42),oldFile);
+  assert.equal(library.files.find(x=>x.id===winterFile.id).source.available,false);
+  assert.deepEqual(await store.blobs.get(winterFile.blobId),pdf);
 });
 
 test('PPT preview conversion is cached and original PowerPoint is retained',async()=>{

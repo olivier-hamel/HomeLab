@@ -23,7 +23,8 @@ and persistent data. Original Git histories are preserved; see
 [repository structure and history](docs/repository.md).
 
 **Bibliothèque** is the French document app: nested folders, PDF/PowerPoint
-imports and previews, and automatic A26 Moodle downloads every 30 minutes.
+imports and previews, and automatic Moodle downloads for the current semester
+every 30 minutes.
 Tempo scans new Library files and keeps event proposals for approval; Mémo
 selects its reference documents from the same Library.
 Its UI lives in `frontend/src/pages/Library.tsx`; its API and durable file

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { MediaError } from "../media/core.ts";
 import { publicAnalysisError } from "../ai/messages.ts";
 import type { MoodleCourse, MoodleFile } from "../moodle/client.ts";
+import { currentCourses, currentSemester } from "../moodle/semester.ts";
 import type { EventInput } from "../calendar/events.ts";
 
 export const MAX_FILE_BYTES = 25 * 1024 * 1024;
@@ -81,12 +82,11 @@ export function moveFolder(library: Library, id: string, parentId: string | null
 }
 export function moodleUsers() { return (process.env.MOODLE_ALLOWED_USERS || "").split(",").map(v => v.trim()).filter(v => /^[a-z0-9][a-z0-9_-]{0,31}$/.test(v)); }
 export function moodleAuthorized(username: string) { return moodleUsers().includes(username); }
-export function semesterCourses(courses: MoodleCourse[], semester = "A26") {
-  const match = /^A(\d{2})$/.exec(semester);
-  if (!match) throw new MediaError("semester", "Configure un semestre d’automne au format A26.", 503);
-  const year = `20${match[1]}`;
-  const pattern = new RegExp(`(?:\\b${year}3\\b|\\bA${year}\\b|\\bA${match[1]}\\b|Automne\\s+${year}\\b)`, "i");
-  return courses.filter(course => pattern.test(`${course.shortname} ${course.fullname}`));
+export function librarySemester(now = new Date()) {
+  return process.env.LIBRARY_MOODLE_SEMESTER?.trim() || currentSemester(now);
+}
+export function semesterCourses(courses: MoodleCourse[], semester = librarySemester()) {
+  return currentCourses(courses, semester);
 }
 export function stableId(value: string) { return createHash("sha256").update(value).digest("hex").slice(0, 32); }
 export function proposalId(fileId: string, event: EventInput) {
@@ -106,5 +106,5 @@ export function publicLibrary(library: Library, allowed: boolean) {
   const sync = { status: privateSync.status, lastAttempt: privateSync.lastAttempt, lastSuccess: privateSync.lastSuccess, message: privateSync.message, saved: privateSync.saved, total: privateSync.total };
   const leaseUntil = privateSync.leaseUntil;
   if (sync.status === "running" && Date.parse(leaseUntil) < Date.now()) { sync.status = "warning"; sync.message = "La synchronisation a été interrompue. Elle reprendra automatiquement."; }
-  return { folders, files, sync, moodleAvailable: allowed && !!process.env.MOODLE_MCP_URL, semester: process.env.LIBRARY_MOODLE_SEMESTER || "A26", intervalMinutes: 30, maxFileBytes: MAX_FILE_BYTES };
+  return { folders, files, sync, moodleAvailable: allowed && !!process.env.MOODLE_MCP_URL, semester: librarySemester(), intervalMinutes: 30, maxFileBytes: MAX_FILE_BYTES };
 }
